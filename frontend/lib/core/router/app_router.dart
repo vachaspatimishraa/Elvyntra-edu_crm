@@ -1,0 +1,72 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import '../auth/auth_provider.dart';
+import '../../features/academics/academics_screen.dart';
+import '../../features/admissions/admissions_screen.dart';
+import '../../features/admissions/leads_screen.dart';
+import '../../features/attendance/attendance_screen.dart';
+import '../../features/auth/login_screen.dart';
+import '../../features/dashboard/dashboard_screen.dart';
+import '../../features/employees/employees_screen.dart';
+import '../../features/exams/exams_screen.dart';
+import '../../features/fees/fees_screen.dart';
+import '../../features/hr/hr_screen.dart';
+import '../../features/organizations/organizations_screen.dart';
+import '../../features/students/students_screen.dart';
+import '../../features/users/users_and_access_screen.dart';
+import '../../shared/widgets/app_shell.dart';
+
+final routerProvider = Provider<GoRouter>((ref) {
+  final auth = ref.watch(authProvider);
+
+  return GoRouter(
+    initialLocation: '/dashboard',
+    redirect: (_, state) {
+      if (!auth.initialized) return null;
+      final loggingIn = state.matchedLocation == '/login';
+      if (!auth.isAuthenticated) {
+        return loggingIn ? null : '/login';
+      }
+      if (loggingIn) return '/dashboard';
+
+      final user = auth.user!;
+      final loc = state.matchedLocation;
+      if (loc.startsWith('/fees') && !user.canManageFees) return '/dashboard';
+      if (loc.startsWith('/organizations') && !user.isSuperAdmin) return '/dashboard';
+      if (loc.startsWith('/users-access') && !user.canManageUsers) return '/dashboard';
+      if (loc.startsWith('/leads') && !user.canViewLeads) return '/dashboard';
+      if (loc.startsWith('/admissions') && !user.canViewAdmissions) return '/dashboard';
+      if (loc.startsWith('/academics') && !user.canViewAcademics) return '/dashboard';
+      if (loc.startsWith('/students') && !user.canViewStudents) return '/dashboard';
+      if (loc.startsWith('/employees') && !user.canViewEmployees) return '/dashboard';
+      if (loc.startsWith('/attendance') && !user.canViewEmployeeAttendance) return '/dashboard';
+      if (loc.startsWith('/hr') && !user.canAccessHrScreen) return '/dashboard';
+      if (loc.startsWith('/exams') && !user.canAccessExamsScreen) return '/dashboard';
+
+      return null;
+    },
+    routes: [
+      GoRoute(path: '/login', builder: (_, _) => const LoginScreen()),
+      ShellRoute(
+        builder: (_, state, child) => AppShell(
+          currentLocation: state.matchedLocation,
+          child: child,
+        ),
+        routes: [
+          GoRoute(path: '/dashboard', builder: (_, _) => const DashboardScreen()),
+          GoRoute(path: '/leads', builder: (_, _) => const LeadsScreen()),
+          GoRoute(path: '/admissions', builder: (_, _) => const AdmissionsScreen()),
+          GoRoute(path: '/academics', builder: (_, _) => const AcademicsScreen()),
+          GoRoute(path: '/students', builder: (_, _) => const StudentsScreen()),
+          GoRoute(path: '/fees', builder: (_, _) => const FeesScreen()),
+          GoRoute(path: '/employees', builder: (_, _) => const EmployeesScreen()),
+          GoRoute(path: '/attendance', builder: (_, _) => const AttendanceScreen()),
+          GoRoute(path: '/hr', builder: (_, _) => const HrScreen()),
+          GoRoute(path: '/exams', builder: (_, _) => const ExamsScreen()),
+          GoRoute(path: '/users-access', builder: (_, _) => const UsersAndAccessScreen()),
+          GoRoute(path: '/organizations', builder: (_, _) => const OrganizationsScreen()),
+        ],
+      ),
+    ],
+  );
+});

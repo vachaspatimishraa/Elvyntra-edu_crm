@@ -1,0 +1,88 @@
+import type { NextFunction, Request, Response } from 'express';
+import jwt from 'jsonwebtoken';
+import { env } from '../config/env.js';
+import { resolveEffectiveAccess } from '../config/permissions.js';
+import { getDb } from '../db/connection.js';
+import type { AuthUser, UserRole } from '../types/express.js';
+import { UnauthorizedError } from '../utils/errors.js';
+
+interface JwtPayload {
+  sub: string;
+  role: UserRole;
+  organizationId: string | null;
+}
+
+export function signAuthToken(user: {
+  id: string;
+  role: UserRole;
+  organizationId: string | null;
+}): string {
+  return jwt.sign(
+    { sub: user.id, role: user.role, organizationId: user.organizationId },
+    env.jwtSecret,
+    { expiresIn: env.jwtExpiresIn as jwt.SignOptions['expiresIn'] },
+  );
+}
+
+export function extractBearerToken(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    return header.slice(7).trim();
+  }
+  if (typeof req.query.token === 'string' && req.query.token.trim().length > 0) {
+    return req.query.token.trim();
+  }
+  return null;
+}
+
+export function requireAuth(req: Request, _res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  if (!token) {
+    return next(new UnauthorizedError('Missing Bearer authentication token'));
+  }
+
+  try {
+    const decoded = jwt.verify(token, env.jwtSecret) as JwtPayload;
+    const db = getDb();
+    const row = db
+      .prepare(
+        `SELECT id, organization_id, branch_id, email, full_name, role, modules_json, permissions_json, is_active
+         FROM users WHERE id = ?`,
+      )
+      .get(decoded.sub) as
+      | {
+          id: string;
+          organization_id: string | null;
+          branch_id: string | null;
+          email: string;
+          full_name: string;
+          role: UserRole;
+          modules_json: string | null;
+          permissions_json: string | null;
+          is_active: number;
+        }
+      | undefined;
+
+    if (!row || row.is_active !== 1) {
+      return next(new UnauthorizedError('User account is inactive or missing'));
+    }
+
+    const access = resolveEffectiveAccess(row.role, row.modules_json, row.permissions_json);
+
+    const authUser: AuthUser = {
+      id: row.id,
+      organizationId: row.organization_id,
+      branchId: row.branch_id,
+      email: row.email,
+      fullName: row.full_name,
+      role: row.role,
+      modules: access.modules,
+      permissions: access.permissions,
+    };
+
+    req.user = authUser;
+    next();
+  } catch {
+    next(new UnauthorizedError('Invalid or expired authentication token'));
+  }
+}

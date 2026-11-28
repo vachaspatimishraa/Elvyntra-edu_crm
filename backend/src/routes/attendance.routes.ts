@@ -1,0 +1,364 @@
+import { Router } from 'express';
+import { v4 as uuidv4 } from 'uuid';
+import { z } from 'zod';
+import { getDb, withTransaction } from '../db/connection.js';
+import { requireAuth } from '../middleware/auth.js';
+import { requirePermission } from '../middleware/rbac.js';
+import { requireTenant } from '../middleware/tenant.js';
+import { asyncHandler } from '../utils/asyncHandler.js';
+import { AppError, NotFoundError } from '../utils/errors.js';
+
+export const attendanceRouter = Router();
+attendanceRouter.use(requireAuth, requireTenant);
+
+// Student Attendance
+attendanceRouter.get(
+  '/students',
+  requirePermission('attendance.students.view', 'attendance.students.mark'),
+  asyncHandler((req, res) => {
+    const cohortId = String(req.query.cohortId || '');
+    const date = String(req.query.date || new Date().toISOString().slice(0, 10));
+    const subjectKey = String(req.query.subjectId || '');
+
+    if (!cohortId) {
+      res.json({ items: [], date });
+      return;
+    }
+
+    const items = getDb()
+      .prepare(
+        `SELECT s.id AS student_id, s.admission_no, s.roll_no,
+                s.first_name || ' ' || s.last_name AS student_name,
+                sa.id AS attendance_id, sa.status, sa.remarks
+         FROM students s
+         LEFT JOIN student_attendance sa
+           ON sa.student_id = s.id
+          AND sa.organization_id = s.organization_id
+          AND sa.cohort_id = s.cohort_id
+          AND sa.attendance_date = ?
+          AND sa.subject_key = ?
+         WHERE s.organization_id = ? AND s.cohort_id = ? AND s.status = 'active'
+         ORDER BY s.roll_no ASC, s.first_name ASC`,
+      )
+      .all(date, subjectKey, req.tenantId, cohortId);
+
+    res.json({ items, date, cohortId, subjectId: subjectKey || null });
+  }),
+);
+
+attendanceRouter.post(
+  '/students/bulk',
+  requirePermission('attendance.students.view', 'attendance.students.mark'),
+  asyncHandler((req, res) => {
+    const schema = z.object({
+      cohortId: z.string().min(1),
+      date: z.string().min(8),
+      subjectId: z.string().optional().nullable(),
+      records: z
+        .array(
+          z.object({
+            studentId: z.string().min(1),
+            status: z.enum(['present', 'absent', 'late', 'half_day', 'excused']),
+            remarks: z.string().optional(),
+          }),
+        )
+        .min(1),
+    });
+    const data = schema.parse(req.body);
+
+    const saved = withTransaction((db) => {
+      const cohort = db
+        .prepare('SELECT id, session_id FROM academic_cohorts WHERE id = ? AND organization_id = ?')
+        .get(data.cohortId, req.tenantId) as { id: string; session_id: string } | undefined;
+      if (!cohort) throw new NotFoundError('Class/Semester cohort not found');
+
+      const subjectKey = data.subjectId || '';
+      const stmt = db.prepare(`
+        INSERT INTO student_attendance (
+          id, organization_id, session_id, cohort_id, student_id, subject_id, subject_key,
+          attendance_date, status, remarks, marked_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (organization_id, cohort_id, student_id, attendance_date, subject_key)
+        DO UPDATE SET
+          status = excluded.status,
+          remarks = excluded.remarks,
+          marked_by = excluded.marked_by
+      `);
+
+      for (const rec of data.records) {
+        stmt.run(
+          uuidv4(),
+          req.tenantId,
+          cohort.session_id,
+          cohort.id,
+          rec.studentId,
+          data.subjectId || null,
+          subjectKey,
+          data.date,
+          rec.status,
+          rec.remarks || null,
+          req.user!.id,
+        );
+      }
+      return data.records.length;
+    });
+
+    res.status(201).json({ savedCount: saved });
+  }),
+);
+
+attendanceRouter.get(
+  '/students/summary',
+  requirePermission('attendance.students.view', 'attendance.students.mark'),
+  asyncHandler((req, res) => {
+    const cohortId = typeof req.query.cohortId === 'string' ? req.query.cohortId : null;
+    const params: unknown[] = [req.tenantId];
+    let filter = '';
+    if (cohortId) {
+      filter = ' AND s.cohort_id = ?';
+      params.push(cohortId);
+    }
+    const items = getDb()
+      .prepare(
+        `SELECT s.id AS student_id, s.admission_no, s.first_name || ' ' || s.last_name AS student_name,
+                COUNT(sa.id) AS total_sessions,
+                SUM(CASE WHEN sa.status IN ('present', 'late') THEN 1 ELSE 0 END) AS present_sessions,
+                SUM(CASE WHEN sa.status = 'absent' THEN 1 ELSE 0 END) AS absent_sessions,
+                CASE WHEN COUNT(sa.id) = 0 THEN 100.0
+                     ELSE ROUND(100.0 * SUM(CASE WHEN sa.status IN ('present', 'late') THEN 1 ELSE 0 END) / COUNT(sa.id), 1)
+                END AS attendance_percentage
+         FROM students s
+         LEFT JOIN student_attendance sa ON sa.student_id = s.id AND sa.organization_id = s.organization_id
+         WHERE s.organization_id = ? AND s.status = 'active' ${filter}
+         GROUP BY s.id
+         ORDER BY attendance_percentage ASC`,
+      )
+      .all(...params);
+    res.json({ items });
+  }),
+);
+
+// Employee Attendance
+attendanceRouter.get(
+  '/employees',
+  requirePermission('attendance.employees.view', 'attendance.employees.manage'),
+  asyncHandler((req, res) => {
+    const date = String(req.query.date || new Date().toISOString().slice(0, 10));
+    const items = getDb()
+      .prepare(
+        `SELECT e.id AS employee_id, e.employee_code, e.first_name || ' ' || e.last_name AS employee_name,
+                e.department, e.designation, e.employee_type,
+                ea.id AS attendance_id, ea.status, ea.check_in_time, ea.check_out_time, ea.remarks,
+                COALESCE(ea.adjustment_type, 'regular') AS adjustment_type, ea.adjustment_reason
+         FROM employees e
+         LEFT JOIN employee_attendance ea
+           ON ea.employee_id = e.id
+          AND ea.organization_id = e.organization_id
+          AND ea.attendance_date = ?
+         WHERE e.organization_id = ? AND e.employment_status IN ('active', 'on_leave')
+         ORDER BY e.department ASC, e.first_name ASC`,
+      )
+      .all(date, req.tenantId);
+
+    res.json({ items, date });
+  }),
+);
+
+attendanceRouter.post(
+  '/employees/bulk',
+  requirePermission('attendance.employees.manage'),
+  asyncHandler((req, res) => {
+    const schema = z.object({
+      date: z.string().min(8),
+      adjustmentReason: z.string().optional(),
+      records: z
+        .array(
+          z.object({
+            employeeId: z.string().min(1),
+            status: z.enum(['present', 'absent', 'late', 'half_day', 'on_leave', 'holiday']),
+            checkInTime: z.string().optional(),
+            checkOutTime: z.string().optional(),
+            remarks: z.string().optional(),
+            adjustmentReason: z.string().optional(),
+          }),
+        )
+        .min(1),
+    });
+    const data = schema.parse(req.body);
+    const today = new Date().toISOString().slice(0, 10);
+    const adjustmentType: 'regular' | 'backdated' | 'advance' =
+      data.date < today ? 'backdated' : data.date > today ? 'advance' : 'regular';
+
+    if (adjustmentType !== 'regular') {
+      const globalReason = data.adjustmentReason?.trim() || '';
+      const missing = data.records.some((r) => !(r.adjustmentReason?.trim() || globalReason));
+      if (missing) {
+        throw new AppError(
+          `A reason is required when marking ${adjustmentType === 'backdated' ? 'previous day (backdated)' : 'future (advance)'} attendance.`,
+          400,
+          'REASON_REQUIRED',
+        );
+      }
+    }
+
+    const saved = withTransaction((db) => {
+      const stmt = db.prepare(`
+        INSERT INTO employee_attendance (
+          id, organization_id, employee_id, attendance_date, status, check_in_time, check_out_time, remarks,
+          adjustment_type, adjustment_reason, marked_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (organization_id, employee_id, attendance_date)
+        DO UPDATE SET
+          status = excluded.status,
+          check_in_time = COALESCE(excluded.check_in_time, employee_attendance.check_in_time),
+          check_out_time = COALESCE(excluded.check_out_time, employee_attendance.check_out_time),
+          remarks = excluded.remarks,
+          adjustment_type = excluded.adjustment_type,
+          adjustment_reason = excluded.adjustment_reason,
+          marked_by = excluded.marked_by
+      `);
+
+      for (const r of data.records) {
+        const reason = adjustmentType === 'regular' ? null : (r.adjustmentReason?.trim() || data.adjustmentReason?.trim() || null);
+        stmt.run(
+          uuidv4(),
+          req.tenantId,
+          r.employeeId,
+          data.date,
+          r.status,
+          r.checkInTime || null,
+          r.checkOutTime || null,
+          r.remarks || null,
+          adjustmentType,
+          reason,
+          req.user!.id,
+        );
+      }
+      return data.records.length;
+    });
+
+    res.status(201).json({ savedCount: saved, adjustmentType });
+  }),
+);
+
+attendanceRouter.post(
+  '/employees/check-in-out',
+  requirePermission('attendance.employees.view', 'attendance.employees.manage'),
+  asyncHandler((req, res) => {
+    const schema = z.object({
+      employeeId: z.string().optional(),
+      action: z.enum(['check_in', 'check_out']),
+      date: z.string().optional(),
+    });
+    const data = schema.parse(req.body);
+    const db = getDb();
+    const date = data.date || new Date().toISOString().slice(0, 10);
+    const nowTime = new Date().toTimeString().slice(0, 5);
+
+    let empId = data.employeeId;
+    if (!empId) {
+      const emp = db
+        .prepare('SELECT id FROM employees WHERE user_id = ? AND organization_id = ?')
+        .get(req.user!.id, req.tenantId) as { id: string } | undefined;
+      if (!emp) throw new NotFoundError('No linked employee record found for current user');
+      empId = emp.id;
+    }
+
+    if (data.action === 'check_in') {
+      db.prepare(`
+        INSERT INTO employee_attendance (id, organization_id, employee_id, attendance_date, status, check_in_time, marked_by)
+        VALUES (?, ?, ?, ?, 'present', ?, ?)
+        ON CONFLICT (organization_id, employee_id, attendance_date)
+        DO UPDATE SET check_in_time = COALESCE(employee_attendance.check_in_time, excluded.check_in_time), status = 'present'
+      `).run(uuidv4(), req.tenantId, empId, date, nowTime, req.user!.id);
+    } else {
+      db.prepare(`
+        UPDATE employee_attendance SET check_out_time = ?
+        WHERE organization_id = ? AND employee_id = ? AND attendance_date = ?
+      `).run(nowTime, req.tenantId, empId, date);
+    }
+
+    res.json({
+      item: db
+        .prepare('SELECT * FROM employee_attendance WHERE organization_id = ? AND employee_id = ? AND attendance_date = ?')
+        .get(req.tenantId, empId, date),
+    });
+  }),
+);
+
+attendanceRouter.get(
+  '/employees/summary',
+  requirePermission('attendance.employees.view', 'attendance.employees.manage'),
+  asyncHandler((req, res) => {
+    const now = new Date();
+    const month = Number(req.query.month || now.getMonth() + 1);
+    const year = Number(req.query.year || now.getFullYear());
+    const ymPrefix = `${year}-${String(month).padStart(2, '0')}`;
+
+    const items = getDb()
+      .prepare(
+        `SELECT e.id AS employee_id, e.employee_code,
+                e.first_name || ' ' || e.last_name AS employee_name,
+                e.department, e.designation, e.employee_type,
+                COUNT(ea.id) AS total_marked,
+                SUM(CASE WHEN ea.status = 'present' THEN 1 ELSE 0 END) AS present_days,
+                SUM(CASE WHEN ea.status = 'late' THEN 1 ELSE 0 END) AS late_days,
+                SUM(CASE WHEN ea.status = 'half_day' THEN 1 ELSE 0 END) AS half_days,
+                SUM(CASE WHEN ea.status = 'absent' THEN 1 ELSE 0 END) AS absent_days,
+                SUM(CASE WHEN ea.status = 'on_leave' THEN 1 ELSE 0 END) AS leave_days,
+                SUM(CASE WHEN ea.status = 'holiday' THEN 1 ELSE 0 END) AS holiday_days,
+                SUM(CASE WHEN ea.adjustment_type = 'backdated' THEN 1 ELSE 0 END) AS backdated_days,
+                SUM(CASE WHEN ea.adjustment_type = 'advance' THEN 1 ELSE 0 END) AS advance_days,
+                CASE WHEN COUNT(ea.id) = 0 THEN 0.0
+                     ELSE ROUND(100.0 * SUM(CASE WHEN ea.status IN ('present', 'late', 'half_day') THEN 1 ELSE 0 END) / COUNT(ea.id), 1)
+                END AS attendance_percentage
+         FROM employees e
+         LEFT JOIN employee_attendance ea
+           ON ea.employee_id = e.id
+          AND ea.organization_id = e.organization_id
+          AND substr(ea.attendance_date, 1, 7) = ?
+         WHERE e.organization_id = ? AND e.employment_status IN ('active', 'on_leave')
+         GROUP BY e.id
+         ORDER BY e.department ASC, e.first_name ASC`,
+      )
+      .all(ymPrefix, req.tenantId);
+
+    res.json({ items, month, year });
+  }),
+);
+
+attendanceRouter.get(
+  '/employees/:employeeId/history',
+  requirePermission('attendance.employees.view', 'attendance.employees.manage'),
+  asyncHandler((req, res) => {
+    const db = getDb();
+    const emp = db
+      .prepare(
+        `SELECT id, employee_code, first_name || ' ' || last_name AS employee_name, department, designation, employee_type
+         FROM employees WHERE id = ? AND organization_id = ?`,
+      )
+      .get(req.params.employeeId, req.tenantId);
+    if (!emp) throw new NotFoundError('Employee not found');
+
+    const month = req.query.month ? Number(req.query.month) : null;
+    const year = req.query.year ? Number(req.query.year) : null;
+    const params: unknown[] = [req.tenantId, req.params.employeeId];
+    let dateFilter = '';
+    if (month && year) {
+      dateFilter = ' AND substr(attendance_date, 1, 7) = ?';
+      params.push(`${year}-${String(month).padStart(2, '0')}`);
+    }
+
+    const items = db
+      .prepare(
+        `SELECT id, attendance_date, status, check_in_time, check_out_time, remarks,
+                COALESCE(adjustment_type, 'regular') AS adjustment_type, adjustment_reason, created_at
+         FROM employee_attendance
+         WHERE organization_id = ? AND employee_id = ? ${dateFilter}
+         ORDER BY attendance_date DESC`,
+      )
+      .all(...params);
+
+    res.json({ employee: emp, items });
+  }),
+);

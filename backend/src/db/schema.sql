@@ -1,0 +1,536 @@
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS organizations (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  code TEXT NOT NULL UNIQUE,
+  crm_title TEXT NOT NULL,
+  short_name TEXT,
+  institution_type TEXT NOT NULL CHECK (institution_type IN ('school', 'college', 'both')),
+  affiliation_board TEXT,
+  custom_domain TEXT UNIQUE,
+  logo_path TEXT,
+  primary_color TEXT NOT NULL DEFAULT '#1E40AF',
+  accent_color TEXT NOT NULL DEFAULT '#0EA5E9',
+  receipt_footer TEXT,
+  show_vendor_branding INTEGER NOT NULL DEFAULT 1,
+  email TEXT,
+  phone TEXT,
+  address TEXT,
+  website TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS branches (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  code TEXT NOT NULL,
+  is_main INTEGER NOT NULL DEFAULT 0,
+  phone TEXT,
+  email TEXT,
+  address TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS academic_sessions (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  start_date TEXT NOT NULL,
+  end_date TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT REFERENCES organizations(id) ON DELETE CASCADE,
+  branch_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  full_name TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('super_admin', 'org_admin', 'accountant', 'hr_manager', 'teacher', 'admissions_counselor', 'staff')),
+  modules_json TEXT NOT NULL DEFAULT '[]',
+  permissions_json TEXT NOT NULL DEFAULT '[]',
+  phone TEXT,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS employees (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  branch_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
+  user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  employee_code TEXT NOT NULL,
+  first_name TEXT NOT NULL,
+  last_name TEXT NOT NULL,
+  email TEXT,
+  phone TEXT NOT NULL,
+  dob TEXT,
+  gender TEXT,
+  department TEXT NOT NULL,
+  designation TEXT NOT NULL,
+  employee_type TEXT NOT NULL CHECK (employee_type IN ('teaching', 'non_teaching')),
+  employment_status TEXT NOT NULL DEFAULT 'active' CHECK (employment_status IN ('active', 'on_leave', 'resigned', 'terminated')),
+  joining_date TEXT NOT NULL,
+  qualification TEXT,
+  specialization TEXT,
+  address TEXT,
+  bank_name TEXT,
+  account_number_masked TEXT,
+  ifsc_or_routing TEXT,
+  tax_id TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, employee_code)
+);
+
+CREATE TABLE IF NOT EXISTS academic_programs (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  branch_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  code TEXT NOT NULL,
+  program_kind TEXT NOT NULL CHECK (program_kind IN ('school_class', 'college_course')),
+  duration_label TEXT,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS academic_cohorts (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES academic_sessions(id) ON DELETE CASCADE,
+  program_id TEXT NOT NULL REFERENCES academic_programs(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  cohort_kind TEXT NOT NULL CHECK (cohort_kind IN ('section', 'semester_batch')),
+  capacity INTEGER NOT NULL DEFAULT 60,
+  class_teacher_id TEXT REFERENCES employees(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS subjects (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  program_id TEXT NOT NULL REFERENCES academic_programs(id) ON DELETE CASCADE,
+  cohort_id TEXT REFERENCES academic_cohorts(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  code TEXT NOT NULL,
+  credits INTEGER NOT NULL DEFAULT 1,
+  subject_type TEXT NOT NULL DEFAULT 'core' CHECK (subject_type IN ('core', 'elective', 'lab')),
+  teacher_id TEXT REFERENCES employees(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS timetable_slots (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES academic_sessions(id) ON DELETE CASCADE,
+  cohort_id TEXT NOT NULL REFERENCES academic_cohorts(id) ON DELETE CASCADE,
+  subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+  teacher_id TEXT REFERENCES employees(id) ON DELETE SET NULL,
+  day_of_week TEXT NOT NULL CHECK (day_of_week IN ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat')),
+  start_time TEXT NOT NULL,
+  end_time TEXT NOT NULL,
+  room_no TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS students (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  branch_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
+  session_id TEXT REFERENCES academic_sessions(id) ON DELETE SET NULL,
+  program_id TEXT REFERENCES academic_programs(id) ON DELETE SET NULL,
+  cohort_id TEXT REFERENCES academic_cohorts(id) ON DELETE SET NULL,
+  academic_year TEXT,
+  semester TEXT,
+  admission_no TEXT NOT NULL,
+  roll_no TEXT,
+  first_name TEXT NOT NULL,
+  last_name TEXT NOT NULL,
+  dob TEXT,
+  gender TEXT,
+  blood_group TEXT,
+  gov_id_number TEXT,
+  email TEXT,
+  phone TEXT,
+  address TEXT,
+  city TEXT,
+  state TEXT,
+  postal_code TEXT,
+  previous_institution TEXT,
+  previous_score TEXT,
+  admission_date TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'alumni', 'transferred', 'suspended')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, admission_no)
+);
+
+CREATE TABLE IF NOT EXISTS student_guardians (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  full_name TEXT NOT NULL,
+  relation TEXT NOT NULL,
+  phone TEXT NOT NULL,
+  email TEXT,
+  occupation TEXT,
+  is_primary INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS admission_inquiries (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  branch_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
+  target_session_id TEXT REFERENCES academic_sessions(id) ON DELETE SET NULL,
+  target_program_id TEXT REFERENCES academic_programs(id) ON DELETE SET NULL,
+  target_cohort_id TEXT REFERENCES academic_cohorts(id) ON DELETE SET NULL,
+  academic_year TEXT,
+  semester TEXT,
+  inquiry_no TEXT NOT NULL,
+  applicant_name TEXT NOT NULL,
+  dob TEXT,
+  gender TEXT,
+  blood_group TEXT,
+  gov_id_number TEXT,
+  guardian_name TEXT,
+  guardian_relation TEXT,
+  guardian_phone TEXT,
+  guardian_email TEXT,
+  phone TEXT NOT NULL,
+  email TEXT,
+  address TEXT,
+  city TEXT,
+  state TEXT,
+  postal_code TEXT,
+  previous_institution TEXT,
+  previous_score TEXT,
+  source TEXT NOT NULL DEFAULT 'walk_in' CHECK (source IN ('walk_in', 'website', 'referral', 'social', 'campaign')),
+  stage TEXT NOT NULL DEFAULT 'new' CHECK (stage IN ('new', 'contacted', 'counseling_scheduled', 'applied', 'approved', 'enrolled', 'lost')),
+  assigned_counselor_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  notes TEXT,
+  expected_joining_date TEXT,
+  converted_student_id TEXT REFERENCES students(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, inquiry_no)
+);
+
+CREATE TABLE IF NOT EXISTS inquiry_followups (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  inquiry_id TEXT NOT NULL REFERENCES admission_inquiries(id) ON DELETE CASCADE,
+  counselor_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  channel TEXT NOT NULL DEFAULT 'call' CHECK (channel IN ('call', 'visit', 'email', 'whatsapp')),
+  summary TEXT NOT NULL,
+  next_followup_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS documents (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  entity_type TEXT NOT NULL CHECK (entity_type IN ('student', 'employee')),
+  entity_id TEXT NOT NULL,
+  doc_type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  stored_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  file_size_bytes INTEGER NOT NULL,
+  verification_status TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending', 'verified', 'rejected')),
+  rejection_reason TEXT,
+  verified_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  verified_at TEXT,
+  expiry_date TEXT,
+  uploaded_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS fee_heads (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  code TEXT NOT NULL,
+  description TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS fee_structures (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES academic_sessions(id) ON DELETE CASCADE,
+  program_id TEXT NOT NULL REFERENCES academic_programs(id) ON DELETE CASCADE,
+  cohort_id TEXT REFERENCES academic_cohorts(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  frequency TEXT NOT NULL CHECK (frequency IN ('one_time', 'monthly', 'quarterly', 'semester', 'annual')),
+  total_amount REAL NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS fee_structure_items (
+  id TEXT PRIMARY KEY,
+  structure_id TEXT NOT NULL REFERENCES fee_structures(id) ON DELETE CASCADE,
+  fee_head_id TEXT NOT NULL REFERENCES fee_heads(id) ON DELETE CASCADE,
+  amount REAL NOT NULL CHECK (amount >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS fee_invoices (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  session_id TEXT REFERENCES academic_sessions(id) ON DELETE SET NULL,
+  structure_id TEXT REFERENCES fee_structures(id) ON DELETE SET NULL,
+  invoice_no TEXT NOT NULL,
+  title TEXT NOT NULL,
+  due_date TEXT NOT NULL,
+  total_amount REAL NOT NULL CHECK (total_amount >= 0),
+  discount_amount REAL NOT NULL DEFAULT 0 CHECK (discount_amount >= 0),
+  discount_reason TEXT,
+  fine_amount REAL NOT NULL DEFAULT 0 CHECK (fine_amount >= 0),
+  paid_amount REAL NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
+  status TEXT NOT NULL DEFAULT 'unpaid' CHECK (status IN ('unpaid', 'partial', 'paid', 'overdue', 'waived')),
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, invoice_no)
+);
+
+CREATE TABLE IF NOT EXISTS fee_invoice_items (
+  id TEXT PRIMARY KEY,
+  invoice_id TEXT NOT NULL REFERENCES fee_invoices(id) ON DELETE CASCADE,
+  fee_head_id TEXT REFERENCES fee_heads(id) ON DELETE SET NULL,
+  label TEXT NOT NULL,
+  amount REAL NOT NULL CHECK (amount >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS fee_payments (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  invoice_id TEXT NOT NULL REFERENCES fee_invoices(id) ON DELETE CASCADE,
+  student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  receipt_no TEXT NOT NULL,
+  amount REAL NOT NULL CHECK (amount > 0),
+  payment_mode TEXT NOT NULL CHECK (payment_mode IN ('cash', 'upi', 'bank_transfer', 'card', 'cheque')),
+  transaction_ref TEXT,
+  remarks TEXT,
+  collected_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  paid_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, receipt_no)
+);
+
+CREATE TABLE IF NOT EXISTS student_attendance (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES academic_sessions(id) ON DELETE CASCADE,
+  cohort_id TEXT NOT NULL REFERENCES academic_cohorts(id) ON DELETE CASCADE,
+  student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  subject_id TEXT REFERENCES subjects(id) ON DELETE SET NULL,
+  subject_key TEXT NOT NULL DEFAULT '',
+  attendance_date TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('present', 'absent', 'late', 'half_day', 'excused')),
+  remarks TEXT,
+  marked_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, cohort_id, student_id, attendance_date, subject_key)
+);
+
+CREATE TABLE IF NOT EXISTS employee_attendance (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  attendance_date TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('present', 'absent', 'late', 'half_day', 'on_leave', 'holiday')),
+  check_in_time TEXT,
+  check_out_time TEXT,
+  remarks TEXT,
+  adjustment_type TEXT NOT NULL DEFAULT 'regular' CHECK (adjustment_type IN ('regular', 'backdated', 'advance')),
+  adjustment_reason TEXT,
+  marked_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, employee_id, attendance_date)
+);
+
+CREATE TABLE IF NOT EXISTS leave_types (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  code TEXT NOT NULL,
+  annual_quota INTEGER NOT NULL DEFAULT 12,
+  is_paid INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS leave_balances (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  leave_type_id TEXT NOT NULL REFERENCES leave_types(id) ON DELETE CASCADE,
+  year INTEGER NOT NULL,
+  allocated_days REAL NOT NULL DEFAULT 0,
+  used_days REAL NOT NULL DEFAULT 0,
+  UNIQUE (employee_id, leave_type_id, year)
+);
+
+CREATE TABLE IF NOT EXISTS leave_requests (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  leave_type_id TEXT NOT NULL REFERENCES leave_types(id) ON DELETE CASCADE,
+  start_date TEXT NOT NULL,
+  end_date TEXT NOT NULL,
+  days_count REAL NOT NULL CHECK (days_count > 0),
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+  reviewed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_at TEXT,
+  review_notes TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS salary_structures (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL UNIQUE REFERENCES employees(id) ON DELETE CASCADE,
+  basic_salary REAL NOT NULL DEFAULT 0,
+  hra REAL NOT NULL DEFAULT 0,
+  allowances REAL NOT NULL DEFAULT 0,
+  pf_deduction REAL NOT NULL DEFAULT 0,
+  tax_deduction REAL NOT NULL DEFAULT 0,
+  other_deductions REAL NOT NULL DEFAULT 0,
+  effective_from TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS payroll_runs (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  month INTEGER NOT NULL CHECK (month BETWEEN 1 AND 12),
+  year INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'finalized', 'paid')),
+  total_gross REAL NOT NULL DEFAULT 0,
+  total_deductions REAL NOT NULL DEFAULT 0,
+  total_net REAL NOT NULL DEFAULT 0,
+  generated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  paid_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, month, year)
+);
+
+CREATE TABLE IF NOT EXISTS payroll_items (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  payroll_run_id TEXT NOT NULL REFERENCES payroll_runs(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  working_days INTEGER NOT NULL DEFAULT 26,
+  present_days REAL NOT NULL DEFAULT 0,
+  paid_leave_days REAL NOT NULL DEFAULT 0,
+  lop_days REAL NOT NULL DEFAULT 0,
+  basic_salary REAL NOT NULL DEFAULT 0,
+  hra REAL NOT NULL DEFAULT 0,
+  allowances REAL NOT NULL DEFAULT 0,
+  gross_pay REAL NOT NULL DEFAULT 0,
+  statutory_deductions REAL NOT NULL DEFAULT 0,
+  lop_deduction REAL NOT NULL DEFAULT 0,
+  net_pay REAL NOT NULL DEFAULT 0,
+  payment_status TEXT NOT NULL DEFAULT 'pending' CHECK (payment_status IN ('pending', 'paid')),
+  payment_ref TEXT,
+  paid_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS exams (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES academic_sessions(id) ON DELETE CASCADE,
+  cohort_id TEXT NOT NULL REFERENCES academic_cohorts(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  exam_type TEXT NOT NULL CHECK (exam_type IN ('unit_test', 'mid_term', 'final', 'practical')),
+  start_date TEXT NOT NULL,
+  end_date TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS exam_subjects (
+  id TEXT PRIMARY KEY,
+  exam_id TEXT NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+  subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+  exam_date TEXT NOT NULL,
+  max_marks REAL NOT NULL DEFAULT 100,
+  passing_marks REAL NOT NULL DEFAULT 35,
+  UNIQUE (exam_id, subject_id)
+);
+
+CREATE TABLE IF NOT EXISTS exam_marks (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  exam_id TEXT NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+  subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+  student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  marks_obtained REAL NOT NULL DEFAULT 0,
+  is_absent INTEGER NOT NULL DEFAULT 0,
+  grade TEXT NOT NULL,
+  remarks TEXT,
+  entered_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (exam_id, subject_id, student_id)
+);
+
+CREATE TABLE IF NOT EXISTS certificates (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  cert_type TEXT NOT NULL CHECK (cert_type IN ('transfer', 'bonafide', 'character', 'completion')),
+  certificate_no TEXT NOT NULL,
+  issue_date TEXT NOT NULL,
+  purpose TEXT,
+  remarks TEXT,
+  issued_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (organization_id, certificate_no)
+);
+
+CREATE TABLE IF NOT EXISTS notices (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  branch_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  audience TEXT NOT NULL DEFAULT 'all' CHECK (audience IN ('all', 'students', 'employees', 'cohort')),
+  target_cohort_id TEXT REFERENCES academic_cohorts(id) ON DELETE SET NULL,
+  priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('normal', 'important', 'urgent')),
+  is_pinned INTEGER NOT NULL DEFAULT 0,
+  expires_at TEXT,
+  published_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  channel TEXT NOT NULL DEFAULT 'in_app' CHECK (channel IN ('in_app', 'sms_log', 'email_log')),
+  category TEXT NOT NULL DEFAULT 'general' CHECK (category IN ('general', 'fee_reminder', 'leave', 'document', 'notice')),
+  title TEXT NOT NULL,
+  message TEXT NOT NULL,
+  reference_type TEXT,
+  reference_id TEXT,
+  is_read INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_students_org ON students(organization_id, cohort_id, status);
+CREATE INDEX IF NOT EXISTS idx_employees_org ON employees(organization_id, department, employment_status);
+CREATE INDEX IF NOT EXISTS idx_documents_entity ON documents(organization_id, entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS idx_invoices_org_student ON fee_invoices(organization_id, student_id, status);
+CREATE INDEX IF NOT EXISTS idx_student_att_date ON student_attendance(organization_id, cohort_id, attendance_date);
+CREATE INDEX IF NOT EXISTS idx_emp_att_date ON employee_attendance(organization_id, attendance_date);
+CREATE INDEX IF NOT EXISTS idx_notices_org ON notices(organization_id, created_at);

@@ -1,0 +1,571 @@
+import { Router } from 'express';
+import { v4 as uuidv4 } from 'uuid';
+import { z } from 'zod';
+import { getDb, withTransaction } from '../db/connection.js';
+import { requireAuth } from '../middleware/auth.js';
+import { requirePermission } from '../middleware/rbac.js';
+import { requireTenant } from '../middleware/tenant.js';
+import { asyncHandler } from '../utils/asyncHandler.js';
+import { formatDualBranding, type OrganizationRow } from '../utils/branding.js';
+import { AppError, NotFoundError } from '../utils/errors.js';
+import { nextSequenceNo, roundMoney } from '../utils/validation.js';
+
+export const feesRouter = Router();
+feesRouter.use(requireAuth, requireTenant);
+
+// Summary KPIs
+feesRouter.get(
+  '/summary',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const db = getDb();
+    const today = new Date().toISOString().slice(0, 10);
+    const totals = db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN status != 'waived' THEN total_amount - discount_amount + fine_amount ELSE 0 END), 0) AS total_billed,
+           COALESCE(SUM(paid_amount), 0) AS total_collected,
+           COALESCE(SUM(CASE WHEN status != 'waived' THEN MAX(0, total_amount - discount_amount + fine_amount - paid_amount) ELSE 0 END), 0) AS total_pending,
+           COALESCE(SUM(CASE WHEN status = 'waived' THEN total_amount ELSE 0 END), 0) AS waived_amount,
+           COUNT(CASE WHEN status IN ('unpaid', 'partial', 'overdue') AND due_date < ? AND (total_amount - discount_amount + fine_amount - paid_amount) > 0 THEN 1 END) AS overdue_count,
+           COALESCE(SUM(CASE WHEN status IN ('unpaid', 'partial', 'overdue') AND due_date < ? AND (total_amount - discount_amount + fine_amount - paid_amount) > 0
+             THEN (total_amount - discount_amount + fine_amount - paid_amount) ELSE 0 END), 0) AS overdue_amount
+         FROM fee_invoices
+         WHERE organization_id = ?`,
+      )
+      .get(today, today, req.tenantId) as Record<string, number>;
+
+    const paymentCount = (
+      db.prepare('SELECT COUNT(*) AS cnt FROM fee_payments WHERE organization_id = ?').get(req.tenantId) as { cnt: number }
+    ).cnt;
+
+    res.json({
+      totalBilled: roundMoney(totals.total_billed || 0),
+      totalCollected: roundMoney(totals.total_collected || 0),
+      totalPending: roundMoney(totals.total_pending || 0),
+      waivedAmount: roundMoney(totals.waived_amount || 0),
+      overdueCount: totals.overdue_count || 0,
+      overdueAmount: roundMoney(totals.overdue_amount || 0),
+      totalPaymentsCount: paymentCount,
+    });
+  }),
+);
+
+// Fee Heads
+feesRouter.get(
+  '/heads',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const items = getDb()
+      .prepare('SELECT * FROM fee_heads WHERE organization_id = ? ORDER BY name ASC')
+      .all(req.tenantId);
+    res.json({ items });
+  }),
+);
+
+feesRouter.post(
+  '/heads',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const schema = z.object({
+      name: z.string().min(2),
+      code: z.string().min(2),
+      description: z.string().optional(),
+    });
+    const data = schema.parse(req.body);
+    const id = uuidv4();
+    getDb()
+      .prepare('INSERT INTO fee_heads (id, organization_id, name, code, description) VALUES (?, ?, ?, ?, ?)')
+      .run(id, req.tenantId, data.name.trim(), data.code.trim().toUpperCase(), data.description || null);
+    res.status(201).json({ item: getDb().prepare('SELECT * FROM fee_heads WHERE id = ?').get(id) });
+  }),
+);
+
+// Fee Structures
+feesRouter.get(
+  '/structures',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const db = getDb();
+    const structures = db
+      .prepare(
+        `SELECT fs.*, p.name AS program_name, c.name AS cohort_name, ses.name AS session_name
+         FROM fee_structures fs
+         JOIN academic_programs p ON p.id = fs.program_id
+         LEFT JOIN academic_cohorts c ON c.id = fs.cohort_id
+         JOIN academic_sessions ses ON ses.id = fs.session_id
+         WHERE fs.organization_id = ?
+         ORDER BY fs.created_at DESC`,
+      )
+      .all(req.tenantId) as Array<Record<string, unknown>>;
+
+    const itemStmt = db.prepare(`
+      SELECT fsi.*, fh.name AS head_name, fh.code AS head_code
+      FROM fee_structure_items fsi
+      JOIN fee_heads fh ON fh.id = fsi.fee_head_id
+      WHERE fsi.structure_id = ?
+    `);
+    for (const s of structures) {
+      s.items = itemStmt.all(s.id);
+    }
+    res.json({ items: structures });
+  }),
+);
+
+feesRouter.post(
+  '/structures',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const schema = z.object({
+      sessionId: z.string().min(1),
+      programId: z.string().min(1),
+      cohortId: z.string().optional(),
+      name: z.string().min(2),
+      frequency: z.enum(['one_time', 'monthly', 'quarterly', 'semester', 'annual']),
+      items: z
+        .array(
+          z.object({
+            feeHeadId: z.string().min(1),
+            amount: z.number().nonnegative(),
+          }),
+        )
+        .min(1),
+    });
+    const data = schema.parse(req.body);
+    const total = roundMoney(data.items.reduce((acc, i) => acc + i.amount, 0));
+    const id = uuidv4();
+
+    withTransaction((db) => {
+      db.prepare(`
+        INSERT INTO fee_structures (id, organization_id, session_id, program_id, cohort_id, name, frequency, total_amount)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, req.tenantId, data.sessionId, data.programId, data.cohortId || null, data.name.trim(), data.frequency, total);
+
+      const insItem = db.prepare('INSERT INTO fee_structure_items (id, structure_id, fee_head_id, amount) VALUES (?, ?, ?, ?)');
+      for (const item of data.items) {
+        insItem.run(uuidv4(), id, item.feeHeadId, roundMoney(item.amount));
+      }
+    });
+
+    res.status(201).json({ item: getDb().prepare('SELECT * FROM fee_structures WHERE id = ?').get(id) });
+  }),
+);
+
+feesRouter.delete(
+  '/structures/:id',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const info = getDb().prepare('DELETE FROM fee_structures WHERE id = ? AND organization_id = ?').run(req.params.id, req.tenantId);
+    if (info.changes === 0) throw new NotFoundError('Fee structure not found');
+    res.json({ deleted: true });
+  }),
+);
+
+// Invoices
+feesRouter.get(
+  '/invoices',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const status = typeof req.query.status === 'string' ? req.query.status : null;
+    const studentId = typeof req.query.studentId === 'string' ? req.query.studentId : null;
+    const params: unknown[] = [req.tenantId];
+    let sql = `
+      SELECT fi.*,
+             s.first_name || ' ' || s.last_name AS student_name,
+             s.admission_no,
+             s.program_id,
+             s.cohort_id,
+             p.name AS program_name,
+             c.name AS cohort_name,
+             ROUND(fi.total_amount - fi.discount_amount + fi.fine_amount - fi.paid_amount, 2) AS balance_amount
+      FROM fee_invoices fi
+      JOIN students s ON s.id = fi.student_id
+      LEFT JOIN academic_programs p ON p.id = s.program_id
+      LEFT JOIN academic_cohorts c ON c.id = s.cohort_id
+      WHERE fi.organization_id = ?
+    `;
+    if (status) {
+      sql += ' AND fi.status = ?';
+      params.push(status);
+    }
+    if (studentId) {
+      sql += ' AND fi.student_id = ?';
+      params.push(studentId);
+    }
+    sql += ' ORDER BY fi.created_at DESC';
+    res.json({ items: getDb().prepare(sql).all(...params) });
+  }),
+);
+
+feesRouter.post(
+  '/invoices',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const schema = z.object({
+      studentId: z.string().min(1),
+      structureId: z.string().optional(),
+      sessionId: z.string().optional(),
+      title: z.string().min(2),
+      dueDate: z.string().min(8),
+      totalAmount: z.number().positive(),
+      discountAmount: z.number().nonnegative().optional(),
+      discountReason: z.string().optional(),
+    });
+    const data = schema.parse(req.body);
+    const id = uuidv4();
+
+    withTransaction((db) => {
+      const stu = db.prepare('SELECT id, session_id FROM students WHERE id = ? AND organization_id = ?').get(data.studentId, req.tenantId) as { id: string; session_id: string | null } | undefined;
+      if (!stu) throw new NotFoundError('Student not found');
+      const invoiceNo = nextSequenceNo(db, 'fee_invoices', 'invoice_no', req.tenantId!, 'INV');
+      db.prepare(`
+        INSERT INTO fee_invoices (
+          id, organization_id, student_id, session_id, structure_id, invoice_no,
+          title, due_date, total_amount, discount_amount, discount_reason, fine_amount, paid_amount, status, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'unpaid', ?)
+      `).run(
+        id,
+        req.tenantId,
+        data.studentId,
+        data.sessionId || stu.session_id || null,
+        data.structureId || null,
+        invoiceNo,
+        data.title.trim(),
+        data.dueDate,
+        roundMoney(data.totalAmount),
+        roundMoney(data.discountAmount ?? 0),
+        data.discountReason || null,
+        req.user!.id,
+      );
+
+      if (data.structureId) {
+        const structItems = db
+          .prepare(
+            `SELECT fsi.fee_head_id, fh.name AS label, fsi.amount
+             FROM fee_structure_items fsi
+             JOIN fee_heads fh ON fh.id = fsi.fee_head_id
+             WHERE fsi.structure_id = ?`,
+          )
+          .all(data.structureId) as Array<{ fee_head_id: string; label: string; amount: number }>;
+        const insItem = db.prepare('INSERT INTO fee_invoice_items (id, invoice_id, fee_head_id, label, amount) VALUES (?, ?, ?, ?, ?)');
+        for (const si of structItems) {
+          insItem.run(uuidv4(), id, si.fee_head_id, si.label, si.amount);
+        }
+      }
+    });
+
+    res.status(201).json({ item: getDb().prepare('SELECT * FROM fee_invoices WHERE id = ?').get(id) });
+  }),
+);
+
+feesRouter.get(
+  '/invoices/:id',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const db = getDb();
+    const item = db
+      .prepare(
+        `SELECT fi.*,
+                s.first_name || ' ' || s.last_name AS student_name,
+                s.admission_no, s.phone AS student_phone,
+                s.program_id, s.cohort_id,
+                p.name AS program_name, c.name AS cohort_name,
+                ROUND(fi.total_amount - fi.discount_amount + fi.fine_amount - fi.paid_amount, 2) AS balance_amount
+         FROM fee_invoices fi
+         JOIN students s ON s.id = fi.student_id
+         LEFT JOIN academic_programs p ON p.id = s.program_id
+         LEFT JOIN academic_cohorts c ON c.id = s.cohort_id
+         WHERE fi.id = ? AND fi.organization_id = ?`,
+      )
+      .get(req.params.id, req.tenantId);
+    if (!item) throw new NotFoundError('Fee invoice not found');
+
+    const items = db.prepare('SELECT * FROM fee_invoice_items WHERE invoice_id = ?').all(req.params.id);
+    const payments = db
+      .prepare(
+        `SELECT fp.*, u.full_name AS collected_by_name
+         FROM fee_payments fp
+         LEFT JOIN users u ON u.id = fp.collected_by
+         WHERE fp.invoice_id = ? AND fp.organization_id = ?
+         ORDER BY fp.paid_at DESC`,
+      )
+      .all(req.params.id, req.tenantId);
+
+    res.json({ item, items, payments });
+  }),
+);
+
+feesRouter.patch(
+  '/invoices/:id',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const schema = z.object({
+      discountAmount: z.number().nonnegative().optional(),
+      discountReason: z.string().optional(),
+      fineAmount: z.number().nonnegative().optional(),
+      dueDate: z.string().min(8).optional(),
+      waive: z.boolean().optional(),
+    });
+    const data = schema.parse(req.body);
+    const db = getDb();
+    const inv = db
+      .prepare('SELECT * FROM fee_invoices WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, req.tenantId) as
+      | {
+          id: string;
+          total_amount: number;
+          discount_amount: number;
+          fine_amount: number;
+          paid_amount: number;
+          due_date: string;
+          status: string;
+        }
+      | undefined;
+    if (!inv) throw new NotFoundError('Fee invoice not found');
+
+    const newDiscount = data.discountAmount !== undefined ? roundMoney(data.discountAmount) : inv.discount_amount;
+    const newFine = data.fineAmount !== undefined ? roundMoney(data.fineAmount) : inv.fine_amount;
+    const payable = roundMoney(inv.total_amount - newDiscount + newFine);
+    if (payable < inv.paid_amount - 0.001) {
+      throw new AppError('Net payable amount cannot be less than already paid amount', 400, 'INVALID_ADJUSTMENT');
+    }
+
+    let nextStatus = inv.status;
+    if (data.waive) {
+      if (inv.paid_amount > 0) {
+        throw new AppError('Cannot waive an invoice that already has payments', 400, 'HAS_PAYMENTS');
+      }
+      nextStatus = 'waived';
+    } else if (inv.status !== 'waived') {
+      nextStatus = inv.paid_amount >= payable - 0.001 ? 'paid' : inv.paid_amount > 0 ? 'partial' : 'unpaid';
+    }
+
+    db.prepare(`
+      UPDATE fee_invoices SET
+        discount_amount = ?,
+        discount_reason = COALESCE(?, discount_reason),
+        fine_amount = ?,
+        due_date = COALESCE(?, due_date),
+        status = ?
+      WHERE id = ? AND organization_id = ?
+    `).run(newDiscount, data.discountReason ?? null, newFine, data.dueDate ?? null, nextStatus, req.params.id, req.tenantId);
+
+    res.json({ item: db.prepare('SELECT * FROM fee_invoices WHERE id = ?').get(req.params.id) });
+  }),
+);
+
+feesRouter.delete(
+  '/invoices/:id',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const db = getDb();
+    const inv = db
+      .prepare('SELECT id, paid_amount FROM fee_invoices WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, req.tenantId) as { id: string; paid_amount: number } | undefined;
+    if (!inv) throw new NotFoundError('Fee invoice not found');
+    if (inv.paid_amount > 0) {
+      throw new AppError('Cannot delete an invoice with recorded payments', 400, 'HAS_PAYMENTS');
+    }
+    db.prepare('DELETE FROM fee_invoices WHERE id = ? AND organization_id = ?').run(req.params.id, req.tenantId);
+    res.json({ deleted: true });
+  }),
+);
+
+feesRouter.post(
+  '/invoices/bulk-generate',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const schema = z.object({
+      structureId: z.string().min(1),
+      cohortId: z.string().min(1),
+      dueDate: z.string().min(8),
+      title: z.string().optional(),
+    });
+    const data = schema.parse(req.body);
+
+    const createdCount = withTransaction((db) => {
+      const structure = db
+        .prepare('SELECT * FROM fee_structures WHERE id = ? AND organization_id = ?')
+        .get(data.structureId, req.tenantId) as { id: string; name: string; total_amount: number; session_id: string } | undefined;
+      if (!structure) throw new NotFoundError('Fee structure not found');
+
+      const structItems = db
+        .prepare(
+          `SELECT fsi.fee_head_id, fh.name AS label, fsi.amount
+           FROM fee_structure_items fsi
+           JOIN fee_heads fh ON fh.id = fsi.fee_head_id
+           WHERE fsi.structure_id = ?`,
+        )
+        .all(structure.id) as Array<{ fee_head_id: string; label: string; amount: number }>;
+
+      const students = db
+        .prepare("SELECT id FROM students WHERE organization_id = ? AND cohort_id = ? AND status = 'active'")
+        .all(req.tenantId, data.cohortId) as Array<{ id: string }>;
+
+      let count = 0;
+      for (const stu of students) {
+        const invId = uuidv4();
+        const invoiceNo = nextSequenceNo(db, 'fee_invoices', 'invoice_no', req.tenantId!, 'INV');
+        db.prepare(`
+          INSERT INTO fee_invoices (
+            id, organization_id, student_id, session_id, structure_id, invoice_no,
+            title, due_date, total_amount, discount_amount, fine_amount, paid_amount, status, created_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'unpaid', ?)
+        `).run(invId, req.tenantId, stu.id, structure.session_id, structure.id, invoiceNo, data.title || structure.name, data.dueDate, structure.total_amount, req.user!.id);
+
+        const insItem = db.prepare('INSERT INTO fee_invoice_items (id, invoice_id, fee_head_id, label, amount) VALUES (?, ?, ?, ?, ?)');
+        for (const si of structItems) {
+          insItem.run(uuidv4(), invId, si.fee_head_id, si.label, si.amount);
+        }
+        count += 1;
+      }
+      return count;
+    });
+
+    res.status(201).json({ generatedInvoices: createdCount });
+  }),
+);
+
+// Payments & Receipts
+feesRouter.get(
+  '/payments',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const items = getDb()
+      .prepare(
+        `SELECT fp.*, fi.invoice_no, fi.title AS invoice_title,
+                s.first_name || ' ' || s.last_name AS student_name, s.admission_no,
+                s.program_id, s.cohort_id,
+                p.name AS program_name, c.name AS cohort_name,
+                u.full_name AS collected_by_name
+         FROM fee_payments fp
+         JOIN fee_invoices fi ON fi.id = fp.invoice_id
+         JOIN students s ON s.id = fp.student_id
+         LEFT JOIN academic_programs p ON p.id = s.program_id
+         LEFT JOIN academic_cohorts c ON c.id = s.cohort_id
+         LEFT JOIN users u ON u.id = fp.collected_by
+         WHERE fp.organization_id = ?
+         ORDER BY fp.paid_at DESC`,
+      )
+      .all(req.tenantId);
+    res.json({ items });
+  }),
+);
+
+feesRouter.post(
+  '/payments',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const schema = z.object({
+      invoiceId: z.string().min(1),
+      amount: z.number().positive(),
+      paymentMode: z.enum(['cash', 'upi', 'bank_transfer', 'card', 'cheque']),
+      transactionRef: z.string().optional(),
+      remarks: z.string().optional(),
+    });
+    const data = schema.parse(req.body);
+
+    const result = withTransaction((db) => {
+      const inv = db
+        .prepare('SELECT * FROM fee_invoices WHERE id = ? AND organization_id = ?')
+        .get(data.invoiceId, req.tenantId) as
+        | {
+            id: string;
+            student_id: string;
+            total_amount: number;
+            discount_amount: number;
+            fine_amount: number;
+            paid_amount: number;
+            status: string;
+          }
+        | undefined;
+      if (!inv) throw new NotFoundError('Fee invoice not found');
+      if (inv.status === 'waived') throw new AppError('Cannot pay a waived invoice', 400, 'INVOICE_WAIVED');
+
+      const payable = roundMoney(inv.total_amount - inv.discount_amount + inv.fine_amount);
+      const balance = roundMoney(payable - inv.paid_amount);
+      const payAmt = roundMoney(data.amount);
+
+      if (balance <= 0) {
+        throw new AppError('Invoice is already fully paid', 400, 'ALREADY_PAID');
+      }
+      if (payAmt > balance + 0.001) {
+        throw new AppError(`Payment amount (${payAmt}) exceeds remaining balance (${balance})`, 400, 'OVERPAYMENT_NOT_ALLOWED');
+      }
+
+      const paymentId = uuidv4();
+      const receiptNo = nextSequenceNo(db, 'fee_payments', 'receipt_no', req.tenantId!, 'RCPT');
+
+      db.prepare(`
+        INSERT INTO fee_payments (
+          id, organization_id, invoice_id, student_id, receipt_no, amount, payment_mode, transaction_ref, remarks, collected_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(paymentId, req.tenantId, inv.id, inv.student_id, receiptNo, payAmt, data.paymentMode, data.transactionRef || null, data.remarks || null, req.user!.id);
+
+      const newPaid = roundMoney(inv.paid_amount + payAmt);
+      const newStatus = newPaid >= payable - 0.001 ? 'paid' : 'partial';
+
+      db.prepare('UPDATE fee_invoices SET paid_amount = ?, status = ? WHERE id = ?').run(newPaid, newStatus, inv.id);
+
+      return {
+        payment: db.prepare('SELECT * FROM fee_payments WHERE id = ?').get(paymentId),
+        invoice: db.prepare('SELECT * FROM fee_invoices WHERE id = ?').get(inv.id),
+      };
+    });
+
+    res.status(201).json(result);
+  }),
+);
+
+feesRouter.get(
+  '/payments/:id/receipt',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const db = getDb();
+    const payment = db
+      .prepare(
+        `SELECT fp.*, fi.invoice_no, fi.title AS invoice_title, fi.total_amount, fi.discount_amount, fi.fine_amount, fi.paid_amount,
+                s.first_name || ' ' || s.last_name AS student_name, s.admission_no, s.roll_no,
+                p.name AS program_name, c.name AS cohort_name,
+                u.full_name AS collected_by_name
+         FROM fee_payments fp
+         JOIN fee_invoices fi ON fi.id = fp.invoice_id
+         JOIN students s ON s.id = fp.student_id
+         LEFT JOIN academic_programs p ON p.id = s.program_id
+         LEFT JOIN academic_cohorts c ON c.id = s.cohort_id
+         LEFT JOIN users u ON u.id = fp.collected_by
+         WHERE fp.id = ? AND fp.organization_id = ?`,
+      )
+      .get(req.params.id, req.tenantId);
+
+    if (!payment) throw new NotFoundError('Payment receipt not found');
+    const org = db.prepare('SELECT * FROM organizations WHERE id = ?').get(req.tenantId) as OrganizationRow;
+    res.json({ receipt: payment, branding: formatDualBranding(org) });
+  }),
+);
+
+feesRouter.get(
+  '/defaulters',
+  requirePermission('fees.view', 'fees.structures.manage', 'fees.invoices.manage', 'fees.payments.collect'),
+  asyncHandler((req, res) => {
+    const items = getDb()
+      .prepare(
+        `SELECT fi.*,
+                s.first_name || ' ' || s.last_name AS student_name,
+                s.admission_no, s.phone AS student_phone,
+                s.program_id, s.cohort_id,
+                p.name AS program_name, c.name AS cohort_name,
+                ROUND(fi.total_amount - fi.discount_amount + fi.fine_amount - fi.paid_amount, 2) AS balance_amount
+         FROM fee_invoices fi
+         JOIN students s ON s.id = fi.student_id
+         LEFT JOIN academic_programs p ON p.id = s.program_id
+         LEFT JOIN academic_cohorts c ON c.id = s.cohort_id
+         WHERE fi.organization_id = ?
+           AND fi.status IN ('unpaid', 'partial', 'overdue')
+           AND (fi.total_amount - fi.discount_amount + fi.fine_amount - fi.paid_amount) > 0
+         ORDER BY fi.due_date ASC`,
+      )
+      .all(req.tenantId);
+    res.json({ items });
+  }),
+);

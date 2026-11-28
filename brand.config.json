@@ -1,0 +1,20 @@
+{
+  "appName": "Elvyntra EduCRM",
+  "shortName": "Elvyntra",
+  "tagline": "Unified School & College Management CRM",
+  "companyName": "Elvyntra",
+  "showPoweredBy": true,
+  "poweredByText": "Powered by Elvyntra",
+  "primaryColor": "#1E40AF",
+  "accentColor": "#0EA5E9",
+  "bundleId": "com.elvyntra.educrm",
+  "executableName": "elvyntra_educrm",
+  "defaultOrgCode": "",
+  "supportEmail": "support@elvyntra.com",
+  "assets": {
+    "logo": "branding/assets/logo.png",
+    "icon": "branding/assets/app_icon.png",
+    "loginBanner": "branding/assets/login_banner.png",
+    "favicon": "branding/assets/favicon.png"
+  }
+}

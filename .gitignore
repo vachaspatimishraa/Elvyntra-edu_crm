@@ -1,0 +1,15 @@
+node_modules/
+dist/
+coverage/
+*.db
+*.db-wal
+*.db-shm
+.env
+backend/storage/uploads/
+backend/storage/*.db*
+frontend/build/
+frontend/.dart_tool/
+frontend/.flutter-plugins*
+frontend/windows/flutter/ephemeral/
+frontend/linux/flutter/ephemeral/
+.DS_Store
