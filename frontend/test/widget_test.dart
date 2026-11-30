@@ -5,12 +5,14 @@ import 'package:elvyntra_educrm/core/auth/auth_models.dart';
 import 'package:elvyntra_educrm/core/auth/auth_provider.dart';
 import 'package:elvyntra_educrm/core/auth/edu_permissions.dart';
 import 'package:elvyntra_educrm/core/branding/institution_vocabulary.dart';
+import 'package:elvyntra_educrm/core/config/app_config.dart';
 import 'package:elvyntra_educrm/core/config/brand_config.g.dart';
 import 'package:elvyntra_educrm/features/auth/login_screen.dart';
 import 'package:elvyntra_educrm/features/users/users_and_access_screen.dart';
 import 'package:elvyntra_educrm/shared/widgets/app_shell.dart';
 import 'package:elvyntra_educrm/shared/widgets/date_time_picker_fields.dart';
 import 'package:elvyntra_educrm/shared/widgets/pdf_generators.dart';
+import 'package:elvyntra_educrm/shared/widgets/ui_kit.dart';
 
 class _TestAuthNotifier extends AuthNotifier {
   final AuthState _seed;
@@ -22,6 +24,8 @@ class _TestAuthNotifier extends AuthNotifier {
   @override
   Future<void> bootstrap() async {}
 }
+
+void _noopPage(int _) {}
 
 void main() {
   test('InstitutionVocabulary adapts labels for School vs College', () {
@@ -37,18 +41,27 @@ void main() {
   });
 
   test('UserModel RBAC permissions enforce role boundaries', () {
-    final teacher = UserModel.fromJson({
+    expect(kRolePresets.any((p) => p.roleId == 'teacher'), isFalse);
+
+    final staffMember = UserModel.fromJson({
       'id': 'u1',
-      'email': 't@school.edu',
-      'fullName': 'Teacher',
-      'role': 'teacher',
+      'email': 'staff@school.edu',
+      'fullName': 'Academic Staff',
+      'role': 'staff',
+      'modules': ['academics', 'students', 'hr'],
+      'permissions': [
+        EduPermissions.academicsView,
+        EduPermissions.studentsView,
+        EduPermissions.attendanceStudentsView,
+        EduPermissions.attendanceStudentsMark,
+      ],
     });
-    expect(teacher.canMarkStudentAttendance, isTrue);
-    expect(teacher.canManageExams, isTrue);
-    expect(teacher.canManageFees, isFalse);
-    expect(teacher.canManageHr, isFalse);
-    expect(teacher.canManageOrgs, isFalse);
-    expect(teacher.canManageUsers, isFalse);
+    expect(staffMember.canMarkStudentAttendance, isTrue);
+    expect(staffMember.canViewStudents, isTrue);
+    expect(staffMember.canManageFees, isFalse);
+    expect(staffMember.canManageHr, isFalse);
+    expect(staffMember.canManageOrgs, isFalse);
+    expect(staffMember.canManageUsers, isFalse);
 
     final customHr = UserModel.fromJson({
       'id': 'u3',
@@ -141,19 +154,27 @@ void main() {
     expect(find.text('UCER CRM'), findsWidgets);
     expect(find.text('Powered by Elvyntra'), findsWidgets);
     expect(find.text('Sign In'), findsOneWidget);
+    expect(find.textContaining('Quick Demo Role Accounts'), findsNothing);
+    expect(find.text('superadmin@elvyntra.com'), findsNothing);
   });
 
-  testWidgets('AppShell hides fee & org tabs for teacher role', (tester) async {
+  testWidgets('AppShell hides fee & org tabs for custom staff role', (tester) async {
     final seedState = AuthState(
       initialized: true,
       token: 'tok',
       vendor: VendorBranding.defaults(),
       user: UserModel.fromJson({
-        'id': 'u1',
+        'id': 'u-staff',
         'organizationId': 'org-sps',
-        'email': 'teacher@springfield.edu',
+        'email': 'staff@springfield.edu',
         'fullName': 'Anil Nair',
-        'role': 'teacher',
+        'role': 'staff',
+        'modules': ['academics', 'students', 'hr'],
+        'permissions': [
+          EduPermissions.academicsView,
+          EduPermissions.studentsView,
+          EduPermissions.attendanceEmployeesView,
+        ],
       }),
       activeOrg: TenantBranding.fromJson({
         'id': 'org-sps',
@@ -178,6 +199,7 @@ void main() {
     );
 
     expect(find.text('Dashboard'), findsOneWidget);
+    expect(find.text('Academics & Timetable'), findsOneWidget);
     expect(find.text('Attendance'), findsOneWidget);
     expect(find.text('Fees & Receipts'), findsNothing);
     expect(find.text('Users & Access'), findsNothing);
@@ -300,5 +322,318 @@ void main() {
     });
     expect(name, 'Aarav_Sharma_-_Term_1_Tuition_Fee.pdf');
     expect(PdfGenerators.amountInWords(4500), 'Four Thousand Five Hundred Rupees Only');
+  });
+
+  testWidgets('AppShell, LoginScreen, and responsive widgets render without overflow across all aspect ratios', (tester) async {
+    final seedState = AuthState(
+      initialized: true,
+      token: 'tok',
+      vendor: VendorBranding.defaults(),
+      user: UserModel.fromJson({
+        'id': 'u-super',
+        'organizationId': 'org-sps',
+        'email': 'superadmin@elvyntra.com',
+        'fullName': 'Super Administrator With Long Name',
+        'role': 'super_admin',
+      }),
+      activeOrg: TenantBranding.fromJson({
+        'id': 'org-sps',
+        'code': 'SPS',
+        'name': 'Springfield Public School',
+        'crmTitle': 'Springfield School CRM',
+        'institutionType': 'school',
+        'showVendorBranding': true,
+      }),
+      organizations: [
+        TenantBranding.fromJson({
+          'id': 'org-sps',
+          'code': 'SPS',
+          'name': 'Springfield Public School',
+          'crmTitle': 'Springfield School CRM',
+          'institutionType': 'school',
+          'showVendorBranding': true,
+        }),
+        TenantBranding.fromJson({
+          'id': 'org-ucer',
+          'code': 'UCER',
+          'name': 'United College of Engineering & Research',
+          'crmTitle': 'UCER College CRM',
+          'institutionType': 'college',
+          'showVendorBranding': true,
+        }),
+      ],
+    );
+
+    const viewports = [
+      Size(320, 568), // Small phone portrait
+      Size(390, 844), // Standard phone portrait
+      Size(844, 390), // Phone landscape (short height)
+      Size(768, 1024), // Tablet portrait
+      Size(1024, 768), // Tablet landscape
+      Size(1920, 1080), // Wide desktop
+    ];
+
+    addTearDown(tester.view.reset);
+
+    for (final size in viewports) {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1.0;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [authProvider.overrideWith(() => _TestAuthNotifier(seedState))],
+          child: const MaterialApp(home: LoginScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: 'LoginScreen overflowed at $size');
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [authProvider.overrideWith(() => _TestAuthNotifier(seedState))],
+          child: MaterialApp(
+            home: AppShell(
+              currentLocation: '/dashboard',
+              child: ListView(
+                children: const [
+                  SectionHeader(
+                    title: 'Very Long Responsive Section Title for Cross-Device Verification',
+                    subtitle: 'Phone, Tablet, Web, Linux, Windows, iOS & macOS layout check',
+                    actions: [
+                      OutlinedButton(onPressed: null, child: Text('Secondary Action')),
+                      FilledButton(onPressed: null, child: Text('Primary Action')),
+                    ],
+                  ),
+                  SizedBox(height: 12),
+                  ResponsiveKpiGrid(
+                    children: [
+                      KpiCard(title: 'Total Staff', value: '42', icon: Icons.badge_outlined),
+                      KpiCard(title: 'Fees Collected', value: '₹12,50,000', icon: Icons.payments_outlined),
+                      KpiCard(title: 'Pending Leaves', value: '7', icon: Icons.pending_actions_outlined),
+                      KpiCard(title: 'Overdue Invoices', value: '3', icon: Icons.warning_amber_rounded),
+                    ],
+                  ),
+                  SizedBox(height: 12),
+                  ResponsiveFormRow(
+                    children: [
+                      TextField(decoration: InputDecoration(labelText: 'First Name')),
+                      TextField(decoration: InputDecoration(labelText: 'Middle Name')),
+                      TextField(decoration: InputDecoration(labelText: 'Last Name')),
+                    ],
+                  ),
+                  SizedBox(height: 12),
+                  ResponsiveEntityCard(
+                    leading: CircleAvatar(child: Text('A')),
+                    title: Text('Aarav Sharma (SPS-2026-0001)'),
+                    subtitle: Text('Class 11 • Section A • Pending Fees & Document Verification'),
+                    trailingWidgets: [
+                      StatusBadge('active'),
+                      OutlinedButton(onPressed: null, child: Text('Edit')),
+                      OutlinedButton(onPressed: null, child: Text('PDF')),
+                    ],
+                  ),
+                  PaginationBar(
+                    page: 1,
+                    totalPages: 100,
+                    total: 10000,
+                    onPageChanged: _noopPage,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: 'AppShell/Widgets overflowed at $size');
+    }
+
+    // Theme icon must be inside the avatar menu, not outside in AppShell AppBar
+    expect(find.byKey(const Key('theme_toggle_button')), findsNothing);
+    expect(find.text('Super Administrator With Long Name'), findsNothing);
+    expect(find.text('Dark Mode'), findsNothing);
+    expect(find.text('Reset Password'), findsNothing);
+    expect(find.text('Logout'), findsNothing);
+    expect(find.byKey(const Key('user_avatar_menu')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('user_avatar_menu')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Super Administrator With Long Name'), findsOneWidget);
+    expect(find.text('Dark Mode'), findsOneWidget);
+    expect(find.text('Reset Password'), findsOneWidget);
+    expect(find.text('Logout'), findsOneWidget);
+
+    // Toggle theme from inside avatar menu and verify state updates to Light Mode label
+    await tester.tap(find.byKey(const Key('menu_theme_toggle')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('user_avatar_menu')));
+    await tester.pumpAndSettle();
+    expect(find.text('Light Mode'), findsOneWidget);
+
+    // Open Reset Password dialog and check validation
+    await tester.tap(find.text('Reset Password'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reset_current_password')), findsOneWidget);
+    expect(find.byKey(const Key('reset_new_password')), findsOneWidget);
+    expect(find.byKey(const Key('reset_confirm_password')), findsOneWidget);
+
+    await tester.enterText(find.byKey(const Key('reset_current_password')), 'Admin123');
+    await tester.enterText(find.byKey(const Key('reset_new_password')), 'NewPass99');
+    await tester.enterText(find.byKey(const Key('reset_confirm_password')), 'Mismatch99');
+    await tester.tap(find.byKey(const Key('reset_password_submit')));
+    await tester.pumpAndSettle();
+    expect(find.text('New password and confirmation do not match.'), findsOneWidget);
+  });
+
+  test('AppConfig.resolveWithBase supports relative /api/v1 and full HTTPS API URLs', () {
+    expect(
+      AppConfig.resolveWithBase('/api/v1', '/api/v1/documents/doc-1'),
+      '/api/v1/documents/doc-1',
+    );
+    expect(
+      AppConfig.resolveWithBase('https://api.school.edu/api/v1', '/uploads/logo.png'),
+      'https://api.school.edu/uploads/logo.png',
+    );
+    expect(
+      AppConfig.resolveWithBase('/api/v1', 'https://cdn.school.edu/logo.png'),
+      'https://cdn.school.edu/logo.png',
+    );
+  });
+
+  test('EduPermissions resolves view dependencies and module read-only subsets', () {
+    expect(
+      EduPermissions.impliedRequirements(EduPermissions.feesPaymentsCollect),
+      contains(EduPermissions.feesView),
+    );
+    expect(
+      EduPermissions.impliedRequirements(EduPermissions.studentsDocsVerify),
+      containsAll([EduPermissions.studentsDocsView, EduPermissions.studentsView]),
+    );
+    expect(
+      EduPermissions.dependentsOf(EduPermissions.feesView),
+      containsAll([EduPermissions.feesPaymentsCollect, EduPermissions.feesInvoicesManage]),
+    );
+    final feesReadOnly = EduPermissions.readOnlyFor(EduModule.fees).map((p) => p.id).toList();
+    expect(feesReadOnly, [EduPermissions.feesView]);
+  });
+
+  testWidgets('UsersAndAccessScreen shows clean empty-org prompt when no activeOrg exists', (tester) async {
+    final seedState = AuthState(
+      initialized: true,
+      token: 'tok',
+      vendor: VendorBranding.defaults(),
+      user: UserModel.fromJson({
+        'id': 'u-super',
+        'organizationId': null,
+        'email': 'elvyntra@gmail.com',
+        'fullName': 'Elvyntra Admin',
+        'role': 'super_admin',
+      }),
+      activeOrg: null,
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [authProvider.overrideWith(() => _TestAuthNotifier(seedState))],
+        child: const MaterialApp(home: Scaffold(body: UsersAndAccessScreen())),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Create or select an organization first'), findsOneWidget);
+  });
+
+  test('UserModel preserves explicit empty arrays, granular fee getters, and safeInitial guard', () {
+    final clearedHr = UserModel.fromJson({
+      'id': 'u-cleared',
+      'email': 'cleared@school.edu',
+      'fullName': 'Cleared HR',
+      'role': 'hr_manager',
+      'modules': <String>[],
+      'permissions': <String>[],
+    });
+    expect(clearedHr.modules, isEmpty);
+    expect(clearedHr.permissions, isEmpty);
+    expect(clearedHr.canAccessHrScreen, isFalse);
+
+    final feeViewer = UserModel.fromJson({
+      'id': 'u-fee-view',
+      'email': 'feeview@school.edu',
+      'fullName': 'Fee Viewer',
+      'role': 'staff',
+      'modules': ['fees'],
+      'permissions': [EduPermissions.feesView],
+    });
+    expect(feeViewer.canViewFees, isTrue);
+    expect(feeViewer.canManageFees, isFalse);
+    expect(feeViewer.canManageInvoices, isFalse);
+    expect(feeViewer.canCollectFees, isFalse);
+
+    expect(safeInitial('', fallback: 'S'), 'S');
+    expect(safeInitial(null), '?');
+    expect(safeInitial('   '), '?');
+    expect(safeInitial('aarav'), 'A');
+  });
+
+  testWidgets('AppShell shows Attendance for student-attendance-only staff', (tester) async {
+    final seedState = AuthState(
+      initialized: true,
+      token: 'tok',
+      vendor: VendorBranding.defaults(),
+      user: UserModel.fromJson({
+        'id': 'u-stu-att',
+        'organizationId': 'org-sps',
+        'email': 'stuatt@springfield.edu',
+        'fullName': 'Roll Call Staff',
+        'role': 'staff',
+        'modules': ['hr'],
+        'permissions': [EduPermissions.attendanceStudentsView, EduPermissions.attendanceStudentsMark],
+      }),
+      activeOrg: TenantBranding.fromJson({
+        'id': 'org-sps',
+        'code': 'SPS',
+        'name': 'Springfield Public School',
+        'crmTitle': 'Springfield School CRM',
+        'institutionType': 'school',
+        'showVendorBranding': true,
+      }),
+    );
+
+    tester.view.physicalSize = const Size(1280, 960);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [authProvider.overrideWith(() => _TestAuthNotifier(seedState))],
+        child: const MaterialApp(
+          home: AppShell(currentLocation: '/dashboard', child: Text('Dashboard')),
+        ),
+      ),
+    );
+    expect(find.text('Attendance'), findsOneWidget);
+    expect(find.text('Leaves & Payroll'), findsNothing);
+  });
+
+  test('PdfGenerators sanitizes non-WinAnsi Unicode text cleanly', () async {
+    const brand = PdfBrandingHeader(
+      institutionName: 'Emoji School 🎓',
+      crmTitle: 'School CRM',
+      showVendorBranding: false,
+      poweredByText: '',
+    );
+    final bytes = await PdfGenerators.buildFeeReceiptBytes(
+      brand: brand,
+      receipt: {
+        'receipt_no': 'RCPT-0001',
+        'student_name': 'Aarav • Sharma ₹',
+        'amount': 1500,
+        'total_amount': 1500,
+        'paid_amount': 1500,
+        'payment_mode': 'upi',
+        'paid_at': '2026-11-29',
+      },
+    );
+    expect(bytes.isNotEmpty, isTrue);
   });
 }

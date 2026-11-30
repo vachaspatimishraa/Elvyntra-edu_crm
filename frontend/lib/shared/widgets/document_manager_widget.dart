@@ -82,17 +82,21 @@ class _DocumentManagerWidgetState extends ConsumerState<DocumentManagerWidget> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setModalState) => AlertDialog(
+          insetPadding: AppResponsive.dialogInsetPadding(ctx),
           title: const Text('Upload Document'),
-          content: SizedBox(
-            width: 420,
+          content: AppResponsive.alertContent(
+            ctx,
+            maxWidth: 420,
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 DropdownButtonFormField<String>(
                   initialValue: selectedType,
+                  isExpanded: true,
                   decoration: const InputDecoration(labelText: 'Document Type'),
                   items: docTypes
-                      .map((e) => DropdownMenuItem(value: e.$1, child: Text(e.$2)))
+                      .map((e) => DropdownMenuItem(value: e.$1, child: Text(e.$2, overflow: TextOverflow.ellipsis)))
                       .toList(),
                   onChanged: (v) => setModalState(() => selectedType = v ?? selectedType),
                 ),
@@ -118,7 +122,10 @@ class _DocumentManagerWidgetState extends ConsumerState<DocumentManagerWidget> {
                     }
                   },
                   icon: const Icon(Icons.attach_file),
-                  label: Text(pickedFile == null ? 'Choose File (PDF/Image/DOC)' : pickedFile!.name),
+                  label: Text(
+                    pickedFile == null ? 'Choose File (PDF/Image/DOC)' : pickedFile!.name,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ],
             ),
@@ -128,7 +135,12 @@ class _DocumentManagerWidgetState extends ConsumerState<DocumentManagerWidget> {
             FilledButton(
               onPressed: () async {
                 if (pickedFile == null || titleCtrl.text.trim().isEmpty) {
-                  showAppSnack(context, 'Select a file and provide a title', isError: true);
+                  showAppSnack(ctx, 'Select a file and provide a title', isError: true);
+                  return;
+                }
+                final fileLen = await pickedFile!.length();
+                if (fileLen != null && fileLen > 10 * 1024 * 1024) {
+                  if (ctx.mounted) showAppSnack(ctx, 'File size exceeds 10 MB limit', isError: true);
                   return;
                 }
                 try {
@@ -157,6 +169,7 @@ class _DocumentManagerWidgetState extends ConsumerState<DocumentManagerWidget> {
         ),
       ),
     );
+    titleCtrl.dispose();
   }
 
   Future<void> _verify(String docId, String status) async {
@@ -166,10 +179,15 @@ class _DocumentManagerWidgetState extends ConsumerState<DocumentManagerWidget> {
       final ok = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
+          insetPadding: AppResponsive.dialogInsetPadding(ctx),
           title: const Text('Reject Document'),
-          content: TextField(
-            controller: ctrl,
-            decoration: const InputDecoration(labelText: 'Rejection Reason'),
+          content: AppResponsive.alertContent(
+            ctx,
+            maxWidth: 380,
+            child: TextField(
+              controller: ctrl,
+              decoration: const InputDecoration(labelText: 'Rejection Reason'),
+            ),
           ),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
@@ -177,8 +195,10 @@ class _DocumentManagerWidgetState extends ConsumerState<DocumentManagerWidget> {
           ],
         ),
       );
-      if (ok != true || ctrl.text.trim().isEmpty) return;
-      reason = ctrl.text.trim();
+      final entered = ctrl.text.trim();
+      ctrl.dispose();
+      if (ok != true || entered.isEmpty) return;
+      reason = entered;
     }
 
     try {
@@ -204,8 +224,20 @@ class _DocumentManagerWidgetState extends ConsumerState<DocumentManagerWidget> {
         await showDialog<void>(
           context: context,
           builder: (ctx) => AlertDialog(
+            insetPadding: AppResponsive.dialogInsetPadding(ctx),
             title: Text(doc['title']?.toString() ?? 'Preview'),
-            content: SizedBox(width: 520, child: Image.memory(bytes, fit: BoxFit.contain)),
+            content: AppResponsive.alertContent(
+              ctx,
+              maxWidth: 520,
+              child: Image.memory(
+                bytes,
+                fit: BoxFit.contain,
+                errorBuilder: (_, _, _) => const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Text('Unable to render preview for this image file.'),
+                ),
+              ),
+            ),
             actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close'))],
           ),
         );
@@ -235,18 +267,24 @@ class _DocumentManagerWidgetState extends ConsumerState<DocumentManagerWidget> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text('Documents ($verified/${_docs.length} verified • $pct%)',
-                style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
-            if (widget.canUpload)
-              FilledButton.icon(
-                onPressed: _uploadDialog,
-                icon: const Icon(Icons.upload_file, size: 18),
-                label: const Text('Upload Document'),
-              ),
-          ],
+        SizedBox(
+          width: double.infinity,
+          child: Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              Text('Documents ($verified/${_docs.length} verified • $pct%)',
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
+              if (widget.canUpload)
+                FilledButton.icon(
+                  onPressed: _uploadDialog,
+                  icon: const Icon(Icons.upload_file, size: 18),
+                  label: const Text('Upload Document'),
+                ),
+            ],
+          ),
         ),
         const SizedBox(height: 10),
         LinearProgressIndicator(value: _docs.isEmpty ? 0 : verified / _docs.length),
@@ -264,45 +302,39 @@ class _DocumentManagerWidgetState extends ConsumerState<DocumentManagerWidget> {
             itemBuilder: (_, idx) {
               final d = _docs[idx];
               final status = d['verification_status']?.toString() ?? 'pending';
-              return Card(
-                child: ListTile(
-                  leading: const Icon(Icons.description_outlined),
-                  title: Text(d['title']?.toString() ?? ''),
-                  subtitle: Text(
-                    '${d['doc_type']} • ${d['file_name']}'
-                    '${d['rejection_reason'] != null ? ' • Rejected: ${d['rejection_reason']}' : ''}',
-                  ),
-                  trailing: Wrap(
-                    spacing: 6,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      StatusBadge(status),
-                      IconButton(
-                        tooltip: 'Preview / Download',
-                        onPressed: () => _previewOrDownload(d),
-                        icon: const Icon(Icons.visibility_outlined),
-                      ),
-                      if (widget.canVerify && status != 'verified')
-                        IconButton(
-                          tooltip: 'Verify',
-                          onPressed: () => _verify(d['id'].toString(), 'verified'),
-                          icon: const Icon(Icons.verified_outlined, color: Color(0xFF15803D)),
-                        ),
-                      if (widget.canVerify && status == 'pending')
-                        IconButton(
-                          tooltip: 'Reject',
-                          onPressed: () => _verify(d['id'].toString(), 'rejected'),
-                          icon: const Icon(Icons.cancel_outlined, color: Color(0xFFB91C1C)),
-                        ),
-                      if (widget.canVerify)
-                        IconButton(
-                          tooltip: 'Delete',
-                          onPressed: () => _delete(d['id'].toString()),
-                          icon: const Icon(Icons.delete_outline),
-                        ),
-                    ],
-                  ),
+              return ResponsiveEntityCard(
+                leading: const Icon(Icons.description_outlined),
+                title: Text(d['title']?.toString() ?? ''),
+                subtitle: Text(
+                  '${d['doc_type']} • ${d['file_name']}'
+                  '${d['rejection_reason'] != null ? ' • Rejected: ${d['rejection_reason']}' : ''}',
                 ),
+                trailingWidgets: [
+                  StatusBadge(status),
+                  IconButton(
+                    tooltip: 'Preview / Download',
+                    onPressed: () => _previewOrDownload(d),
+                    icon: const Icon(Icons.visibility_outlined),
+                  ),
+                  if (widget.canVerify && status != 'verified')
+                    IconButton(
+                      tooltip: 'Verify',
+                      onPressed: () => _verify(d['id'].toString(), 'verified'),
+                      icon: const Icon(Icons.verified_outlined, color: Color(0xFF15803D)),
+                    ),
+                  if (widget.canVerify && status == 'pending')
+                    IconButton(
+                      tooltip: 'Reject',
+                      onPressed: () => _verify(d['id'].toString(), 'rejected'),
+                      icon: const Icon(Icons.cancel_outlined, color: Color(0xFFB91C1C)),
+                    ),
+                  if (widget.canVerify)
+                    IconButton(
+                      tooltip: 'Delete',
+                      onPressed: () => _delete(d['id'].toString()),
+                      icon: const Icon(Icons.delete_outline),
+                    ),
+                ],
               );
             },
           ),

@@ -5,6 +5,7 @@ import { getDb } from '../db/connection.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { formatDualBranding, type OrganizationRow } from '../utils/branding.js';
 import { NotFoundError } from '../utils/errors.js';
+import { safeResolveUploadPath } from '../utils/validation.js';
 
 export const brandingRouter = Router();
 
@@ -38,11 +39,12 @@ brandingRouter.get(
   '/logo/:orgId',
   asyncHandler((req, res) => {
     const org = getDb()
-      .prepare('SELECT logo_path FROM organizations WHERE id = ?')
+      .prepare("SELECT logo_path FROM organizations WHERE id = ? AND status = 'active'")
       .get(req.params.orgId) as { logo_path: string | null } | undefined;
-    if (!org?.logo_path || !fs.existsSync(org.logo_path)) {
+    const resolved = safeResolveUploadPath(org?.logo_path);
+    if (!resolved || !fs.existsSync(resolved)) {
       throw new NotFoundError('Organization logo not found');
     }
-    res.sendFile(org.logo_path);
+    res.sendFile(resolved);
   }),
 );

@@ -1,3 +1,5 @@
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,7 +9,8 @@ import { createApp } from '../src/app.js';
 import { env } from '../src/config/env.js';
 import { closeDb, createDatabase, setDbForTesting } from '../src/db/connection.js';
 import { runMigrations } from '../src/db/migrate.js';
-import { seedDatabase } from '../src/db/seed.js';
+import { ensureDefaultAdminAccount, seedDatabase } from '../src/db/seed.js';
+import { assertProductionConfig } from '../src/config/env.js';
 
 describe('Elvyntra EduCRM Backend API', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'elvyntra-educrm-test-'));
@@ -57,6 +60,7 @@ describe('Elvyntra EduCRM Backend API', () => {
     const health = await request(app).get('/api/v1/health');
     expect(health.status).toBe(200);
     expect(health.body.vendor).toBe('Elvyntra');
+    expect(health.body.database).toBe('connected');
 
     const ucerBrand = await request(app).get('/api/v1/branding?orgCode=UCER');
     expect(ucerBrand.status).toBe(200);
@@ -248,31 +252,6 @@ describe('Elvyntra EduCRM Backend API', () => {
     expect(teacherSlip.lop_days).toBe(2);
     expect(teacherSlip.lop_deduction).toBeGreaterThan(0);
     expect(teacherSlip.net_pay).toBeLessThan(teacherSlip.gross_pay);
-  });
-
-  it('records exam marks, grades, report card, and certificates', async () => {
-    const marks = await request(app)
-      .post('/api/v1/exams/ex-sps-mid/marks/bulk')
-      .set('Authorization', `Bearer ${spsTeacherToken}`)
-      .send({
-        subjectId: 'sub-sps-math',
-        entries: [{ studentId: 'stu-sps-2', marksObtained: 84 }],
-      });
-    expect(marks.status).toBe(201);
-
-    const card = await request(app)
-      .get('/api/v1/exams/report-card?examId=ex-sps-mid&studentId=stu-sps-2')
-      .set('Authorization', `Bearer ${spsAdminToken}`);
-    expect(card.status).toBe(200);
-    expect(card.body.subjects[0].grade).toBe('A');
-    expect(card.body.summary.result).toBe('PASS');
-
-    const cert = await request(app)
-      .post('/api/v1/exams/certificates')
-      .set('Authorization', `Bearer ${spsAdminToken}`)
-      .send({ studentId: 'stu-sps-1', certType: 'bonafide', purpose: 'Passport application' });
-    expect(cert.status).toBe(201);
-    expect(cert.body.item.certificate_no).toMatch(/^CERT-\d{4}-\d{4}$/);
   });
 
   it('allows org_admin to create custom-permission users and dynamically update module access', async () => {
@@ -580,5 +559,890 @@ describe('Elvyntra EduCRM Backend API', () => {
     const row = getBack.body.items.find((i: { employee_id: string }) => i.employee_id === 'emp-sps-1');
     expect(row.adjustment_type).toBe('backdated');
     expect(row.adjustment_reason).toBe('Biometric sync offline yesterday');
+  });
+
+  it('supports leave balances, cancel pending leave, salary structures list, and deleting unpaid payroll runs', async () => {
+    const salList = await request(app)
+      .get('/api/v1/hr/salary-structures')
+      .set('Authorization', `Bearer ${spsHrToken}`);
+    expect(salList.status).toBe(200);
+    expect(salList.body.items.length).toBeGreaterThan(0);
+
+    const balances = await request(app)
+      .get('/api/v1/hr/leave-balances')
+      .set('Authorization', `Bearer ${spsHrToken}`);
+    expect(balances.status).toBe(200);
+    expect(balances.body.items.length).toBeGreaterThan(0);
+
+    const reqLeave = await request(app)
+      .post('/api/v1/hr/leaves')
+      .set('Authorization', `Bearer ${spsTeacherToken}`)
+      .send({
+        leaveTypeId: 'lt-sps-cl',
+        startDate: '2026-11-12',
+        endDate: '2026-11-12',
+        daysCount: 1,
+        reason: 'Personal errand',
+      });
+    expect(reqLeave.status).toBe(201);
+
+    const cancel = await request(app)
+      .patch(`/api/v1/hr/leaves/${reqLeave.body.item.id}/cancel`)
+      .set('Authorization', `Bearer ${spsTeacherToken}`);
+    expect(cancel.status).toBe(200);
+    expect(cancel.body.item.status).toBe('cancelled');
+
+    const run = await request(app)
+      .post('/api/v1/hr/payroll/runs')
+      .set('Authorization', `Bearer ${spsHrToken}`)
+      .send({ month: 12, year: 2026, workingDays: 24 });
+    expect(run.status).toBe(201);
+
+    const delRun = await request(app)
+      .delete(`/api/v1/hr/payroll/runs/${run.body.item.id}`)
+      .set('Authorization', `Bearer ${spsHrToken}`);
+    expect(delRun.status).toBe(200);
+    expect(delRun.body.deleted).toBe(true);
+  });
+
+  it('supports suspending, reactivating, and permanently deleting customer organizations and staff users', async () => {
+    const createCust = await request(app)
+      .post('/api/v1/organizations')
+      .set('Authorization', `Bearer ${superToken}`)
+      .send({
+        name: 'PITM Institute of Technology',
+        code: 'PITM',
+        crmTitle: 'PITM CRM',
+        institutionType: 'college',
+        adminEmail: 'admin@pitm.edu',
+        adminPassword: 'Password123',
+      });
+    expect(createCust.status).toBe(201);
+    const pitmId = createCust.body.item.id as string;
+
+    const suspendRes = await request(app)
+      .patch(`/api/v1/organizations/${pitmId}`)
+      .set('Authorization', `Bearer ${superToken}`)
+      .send({ status: 'suspended' });
+    expect(suspendRes.status).toBe(200);
+    expect(suspendRes.body.item.status).toBe('suspended');
+
+    const blockedLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'admin@pitm.edu', password: 'Password123' });
+    expect(blockedLogin.status).toBe(401);
+
+    const reactivateRes = await request(app)
+      .patch(`/api/v1/organizations/${pitmId}`)
+      .set('Authorization', `Bearer ${superToken}`)
+      .send({ status: 'active' });
+    expect(reactivateRes.status).toBe(200);
+
+    const pitmAdminLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'admin@pitm.edu', password: 'Password123' });
+    expect(pitmAdminLogin.status).toBe(200);
+    const pitmAdminId = pitmAdminLogin.body.user.id as string;
+
+    const createStaff = await request(app)
+      .post('/api/v1/organizations/users')
+      .set('Authorization', `Bearer ${pitmAdminLogin.body.token}`)
+      .send({
+        email: 'temp.staff@pitm.edu',
+        password: 'Password123',
+        fullName: 'Temp Staff',
+        role: 'staff',
+      });
+    expect(createStaff.status).toBe(201);
+
+    const selfDel = await request(app)
+      .delete(`/api/v1/organizations/users/${pitmAdminId}`)
+      .set('Authorization', `Bearer ${pitmAdminLogin.body.token}`);
+    expect(selfDel.status).toBe(400);
+
+    const staffDel = await request(app)
+      .delete(`/api/v1/organizations/users/${createStaff.body.item.id}`)
+      .set('Authorization', `Bearer ${pitmAdminLogin.body.token}`);
+    expect(staffDel.status).toBe(200);
+
+    const delOrg = await request(app)
+      .delete(`/api/v1/organizations/${pitmId}`)
+      .set('Authorization', `Bearer ${superToken}`);
+    expect(delOrg.status).toBe(200);
+
+    const deletedLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'admin@pitm.edu', password: 'Password123' });
+    expect(deletedLogin.status).toBe(401);
+  });
+
+  it('enforces security boundaries: rejects query-string JWTs, magic-byte spoofing, cross-tenant refs, negative-net discounts, IDORs, and rate limits', async () => {
+    // 1. Rejects query-param JWT tokens
+    const queryJwt = await request(app).get(`/api/v1/students?token=${spsAdminToken}`);
+    expect(queryJwt.status).toBe(401);
+
+    // 2. HR-only user (without students module) cannot access student PII or student documents
+    const hrOnlyUser = await request(app)
+      .post('/api/v1/organizations/users')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({
+        fullName: 'Strict HR Only',
+        email: 'strict.hr@springfield.edu',
+        password: 'Password123',
+        role: 'staff',
+        modules: ['hr'],
+        permissions: ['employees.view'],
+      });
+    expect(hrOnlyUser.status).toBe(201);
+    const hrOnlyLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'strict.hr@springfield.edu', password: 'Password123' });
+    const hrOnlyToken = hrOnlyLogin.body.token as string;
+
+    const hrStudents = await request(app)
+      .get('/api/v1/students')
+      .set('Authorization', `Bearer ${hrOnlyToken}`);
+    expect(hrStudents.status).toBe(403);
+
+    // Upload a valid PDF first as admin
+    const validUpload = await request(app)
+      .post('/api/v1/documents/upload')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .field('entityType', 'student')
+      .field('entityId', 'stu-sps-1')
+      .field('docType', 'id_proof')
+      .field('title', 'ID Card')
+      .attach('file', Buffer.from('%PDF-1.4\n%Valid\n'), {
+        filename: 'id.pdf',
+        contentType: 'application/pdf',
+      });
+    expect(validUpload.status).toBe(201);
+    const stuDocId = validUpload.body.item.id as string;
+
+    const hrDocDl = await request(app)
+      .get(`/api/v1/documents/${stuDocId}/download`)
+      .set('Authorization', `Bearer ${hrOnlyToken}`);
+    expect(hrDocDl.status).toBe(403);
+
+    // 3. Reject disguised HTML/script uploaded with .png extension
+    const spoofUpload = await request(app)
+      .post('/api/v1/documents/upload')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .field('entityType', 'student')
+      .field('entityId', 'stu-sps-1')
+      .field('docType', 'other')
+      .field('title', 'Spoofed PNG')
+      .attach('file', Buffer.from('<script>alert(1)</script>'), {
+        filename: 'evil.png',
+        contentType: 'image/png',
+      });
+    expect(spoofUpload.status).toBe(400);
+    expect(spoofUpload.body.error.code).toBe('INVALID_FILE_SIGNATURE');
+
+    // 4. Teacher cannot read employee salary/bank details or clock-in/submit leave for another employee
+    const empListAsTeacher = await request(app)
+      .get('/api/v1/employees')
+      .set('Authorization', `Bearer ${spsTeacherToken}`);
+    expect(empListAsTeacher.status).toBe(200);
+    expect(empListAsTeacher.body.items[0].basic_salary).toBeUndefined();
+    expect(empListAsTeacher.body.items[0].bank_name).toBeUndefined();
+
+    const empDetailAsTeacher = await request(app)
+      .get('/api/v1/employees/emp-sps-2')
+      .set('Authorization', `Bearer ${spsTeacherToken}`);
+    expect(empDetailAsTeacher.status).toBe(403);
+
+    const peerCheckIn = await request(app)
+      .post('/api/v1/attendance/employees/check-in-out')
+      .set('Authorization', `Bearer ${spsTeacherToken}`)
+      .send({ employeeId: 'emp-sps-2', action: 'check_in' });
+    expect(peerCheckIn.status).toBe(403);
+
+    const peerLeave = await request(app)
+      .post('/api/v1/hr/leaves')
+      .set('Authorization', `Bearer ${spsTeacherToken}`)
+      .send({
+        employeeId: 'emp-sps-2',
+        leaveTypeId: 'lt-sps-cl',
+        startDate: '2026-12-20',
+        endDate: '2026-12-20',
+        daysCount: 1,
+        reason: 'Unauthorized proxy leave',
+      });
+    expect(peerLeave.status).toBe(403);
+
+    // 5. Read-only fees.view user cannot mutate invoices or record payments
+    const roUser = await request(app)
+      .post('/api/v1/organizations/users')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({
+        fullName: 'Audit Fee Viewer',
+        email: 'audit.fees@springfield.edu',
+        password: 'Password123',
+        role: 'staff',
+        modules: ['fees'],
+        permissions: ['fees.view'],
+      });
+    expect(roUser.status).toBe(201);
+    const roLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'audit.fees@springfield.edu', password: 'Password123' });
+    expect(roLogin.status).toBe(200);
+
+    const roInvList = await request(app)
+      .get('/api/v1/fees/invoices')
+      .set('Authorization', `Bearer ${roLogin.body.token}`);
+    expect(roInvList.status).toBe(200);
+
+    const roMutate = await request(app)
+      .post('/api/v1/fees/invoices')
+      .set('Authorization', `Bearer ${roLogin.body.token}`)
+      .send({ studentId: 'stu-sps-1', title: 'Bad', dueDate: '2026-12-30', totalAmount: 500 });
+    expect(roMutate.status).toBe(403);
+
+    // 6. Rejects cross-tenant FK injection & invalid discounts
+    const crossCohortStu = await request(app)
+      .post('/api/v1/students')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ firstName: 'Cross', lastName: 'Tenant', cohortId: 'coh-ucer-bca1' });
+    expect(crossCohortStu.status).toBe(404);
+
+    const badDiscount = await request(app)
+      .post('/api/v1/fees/invoices')
+      .set('Authorization', `Bearer ${spsAccToken}`)
+      .send({
+        studentId: 'stu-sps-1',
+        title: 'Invalid Discount Invoice',
+        dueDate: '2026-12-30',
+        totalAmount: 1000,
+        discountAmount: 2500,
+      });
+    expect(badDiscount.status).toBe(400);
+
+    // 7. Rate limiter blocks excessive auth attempts
+    let hit429 = false;
+    for (let i = 0; i < 30; i++) {
+      const attempt = await request(app)
+        .post('/api/v1/auth/login')
+        .set('x-enforce-rate-limit', '1')
+        .send({ email: 'wrong@springfield.edu', password: 'wrong' });
+      if (attempt.status === 429) {
+        hit429 = true;
+        break;
+      }
+    }
+    expect(hit429).toBe(true);
+  });
+
+  it('provisions only the default super_admin account on a clean database', () => {
+    const cleanDir = fs.mkdtempSync(path.join(os.tmpdir(), 'elvyntra-clean-db-'));
+    const cleanDbPath = path.join(cleanDir, 'clean.db');
+    const cleanDb = createDatabase(cleanDbPath);
+    try {
+      runMigrations(cleanDb);
+      ensureDefaultAdminAccount(cleanDb);
+      ensureDefaultAdminAccount(cleanDb); // idempotent on restart
+
+      const users = cleanDb.prepare('SELECT email, password_hash, role, is_active FROM users').all() as Array<{
+        email: string;
+        password_hash: string;
+        role: string;
+        is_active: number;
+      }>;
+      expect(users).toHaveLength(1);
+      expect(users[0].email).toBe('elvyntra@gmail.com');
+      expect(users[0].role).toBe('super_admin');
+      expect(users[0].is_active).toBe(1);
+      expect(bcrypt.compareSync('Admin123', users[0].password_hash)).toBe(true);
+
+      const orgCount = (cleanDb.prepare('SELECT COUNT(*) AS cnt FROM organizations').get() as { cnt: number }).cnt;
+      expect(orgCount).toBe(0);
+    } finally {
+      cleanDb.close();
+      fs.rmSync(cleanDir, { recursive: true, force: true });
+    }
+  });
+
+  it('allows an authenticated user to reset password with current and new password', async () => {
+    const createRes = await request(app)
+      .post('/api/v1/organizations/users')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({
+        email: 'reset.user@springfield.edu',
+        password: 'OldPass123',
+        fullName: 'Password Reset Tester',
+        role: 'staff',
+      });
+    expect(createRes.status).toBe(201);
+
+    const firstLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'reset.user@springfield.edu', password: 'OldPass123' });
+    expect(firstLogin.status).toBe(200);
+    const userToken = firstLogin.body.token as string;
+
+    const wrongCurr = await request(app)
+      .post('/api/v1/auth/change-password')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ currentPassword: 'WrongPassword', newPassword: 'NewPass456' });
+    expect(wrongCurr.status).toBe(400);
+
+    const resetRes = await request(app)
+      .post('/api/v1/auth/change-password')
+      .set('Authorization', `Bearer ${userToken}`)
+      .send({ currentPassword: 'OldPass123', newPassword: 'NewPass456' });
+    expect(resetRes.status).toBe(200);
+
+    const oldLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'reset.user@springfield.edu', password: 'OldPass123' });
+    expect(oldLogin.status).toBe(401);
+
+    const newLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'reset.user@springfield.edu', password: 'NewPass456' });
+    expect(newLogin.status).toBe(200);
+
+    // Old JWT captured before password reset must be rejected immediately (token_version check)
+    const staleCall = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${userToken}`);
+    expect(staleCall.status).toBe(401);
+
+    // Admin resets ANOTHER user's password WITHOUT currentPassword
+    const targetId = firstLogin.body.user.id as string;
+    const adminOverride = await request(app)
+      .post(`/api/v1/organizations/users/${targetId}/reset-password`)
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ newPassword: 'AdminSet789' });
+    expect(adminOverride.status).toBe(200);
+
+    // Admin CANNOT reset THEIR OWN password without currentPassword
+    const spsMe = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    const spsAdminId = spsMe.body.user.id as string;
+    const selfNoCurr = await request(app)
+      .post(`/api/v1/organizations/users/${spsAdminId}/reset-password`)
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ newPassword: 'SelfHack999' });
+    expect(selfNoCurr.status).toBe(400);
+
+    const selfWrongCurr = await request(app)
+      .post(`/api/v1/organizations/users/${spsAdminId}/reset-password`)
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ currentPassword: 'WrongPassword', newPassword: 'SelfHack999' });
+    expect(selfWrongCurr.status).toBe(400);
+
+    const selfValid = await request(app)
+      .post(`/api/v1/organizations/users/${spsAdminId}/reset-password`)
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ currentPassword: 'Pass@1234', newPassword: 'SelfValid999' });
+    expect(selfValid.status).toBe(200);
+    expect(typeof selfValid.body.token).toBe('string');
+
+    // Old spsAdminToken was revoked when password changed; switch back with new token
+    const staleAdmin = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    expect(staleAdmin.status).toBe(401);
+
+    const restoreAdmin = await request(app)
+      .post('/api/v1/auth/change-password')
+      .set('Authorization', `Bearer ${selfValid.body.token}`)
+      .send({ currentPassword: 'SelfValid999', newPassword: 'Pass@1234' });
+    expect(restoreAdmin.status).toBe(200);
+    spsAdminToken = restoreAdmin.body.token as string;
+  });
+
+  it('returns 413 for oversized JSON payloads and structured pagination on students', async () => {
+    const oversized = await request(app)
+      .post('/api/v1/auth/login')
+      .set('Content-Type', 'application/json')
+      .send(JSON.stringify({ email: 'a@b.com', password: 'x'.repeat(2500000) }));
+    expect(oversized.status).toBe(413);
+    expect(oversized.body.error.code).toBe('PAYLOAD_TOO_LARGE');
+
+    const paged = await request(app)
+      .get('/api/v1/students?page=1&limit=1')
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    expect(paged.status).toBe(200);
+    expect(paged.body.items).toHaveLength(1);
+    expect(paged.body.total).toBeGreaterThanOrEqual(1);
+    expect(paged.body.page).toBe(1);
+    expect(paged.body.limit).toBe(1);
+  });
+
+  it('refines Users & Access: filters by role/status/search, prevents self-lockout, retains empty custom perms, and revokes token on suspend', async () => {
+    const spsMe = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    const spsAdminId = spsMe.body.user.id as string;
+
+    // 1. Self-lockout protection
+    const lockDeactivate = await request(app)
+      .patch(`/api/v1/organizations/users/${spsAdminId}`)
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ isActive: false });
+    expect(lockDeactivate.status).toBe(400);
+    expect(lockDeactivate.body.error.code).toBe('CANNOT_LOCK_SELF');
+
+    const lockDowngrade = await request(app)
+      .patch(`/api/v1/organizations/users/${spsAdminId}`)
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ role: 'staff', modules: ['academics'], permissions: ['academics.view'] });
+    expect(lockDowngrade.status).toBe(400);
+    expect(lockDowngrade.body.error.code).toBe('CANNOT_LOCK_SELF');
+
+    // Catalog and user creation must no longer expose 'teacher' preset option
+    const catalog = await request(app)
+      .get('/api/v1/organizations/permissions-catalog')
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    expect(catalog.status).toBe(200);
+    expect(catalog.body.presets.teacher).toBeUndefined();
+
+    const rejectTeacher = await request(app)
+      .post('/api/v1/organizations/users')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({
+        email: 'legacy.teacher@springfield.edu',
+        password: 'Pass@1234',
+        fullName: 'Legacy Teacher',
+        role: 'teacher',
+      });
+    expect(rejectTeacher.status).toBe(400);
+
+    // 2. Create user, filter via ?role=&status=&search=, clear permissions cleanly, and suspend (revoking token)
+    const created = await request(app)
+      .post('/api/v1/organizations/users')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({
+        email: 'access.refined@springfield.edu',
+        password: 'Pass@1234',
+        fullName: 'Access Refined Staff',
+        role: 'admissions_counselor',
+      });
+    expect(created.status).toBe(201);
+    const uid = created.body.item.id as string;
+
+    const filtered = await request(app)
+      .get('/api/v1/organizations/users?role=admissions_counselor&status=active&search=Refined')
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    expect(filtered.status).toBe(200);
+    expect(filtered.body.items.some((u: { id: string }) => u.id === uid)).toBe(true);
+
+    // Explicitly clearing all modules/permissions must stay empty instead of reverting to preset
+    const cleared = await request(app)
+      .patch(`/api/v1/organizations/users/${uid}`)
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ modules: [], permissions: [] });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body.item.modules).toEqual([]);
+    expect(cleared.body.item.permissions).toEqual([]);
+
+    const userLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'access.refined@springfield.edu', password: 'Pass@1234' });
+    expect(userLogin.status).toBe(200);
+    const activeToken = userLogin.body.token as string;
+
+    const suspend = await request(app)
+      .patch(`/api/v1/organizations/users/${uid}`)
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ isActive: false });
+    expect(suspend.status).toBe(200);
+
+    const revokedCheck = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${activeToken}`);
+    expect(revokedCheck.status).toBe(401);
+  });
+
+  it('rejects weak JWT_SECRET when NODE_ENV=production', () => {
+    const prevEnv = process.env.NODE_ENV;
+    const prevSecret = process.env.JWT_SECRET;
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.JWT_SECRET = 'too-short';
+      expect(() => assertProductionConfig()).toThrow(/JWT_SECRET/);
+
+      process.env.JWT_SECRET = 'a'.repeat(48);
+      process.env.CORS_ORIGIN = 'https://crm.example.com';
+      expect(() => assertProductionConfig()).not.toThrow();
+
+      process.env.CORS_ORIGIN = '*';
+      expect(() => assertProductionConfig()).toThrow(/CORS_ORIGIN/);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      if (prevSecret === undefined) {
+        delete process.env.JWT_SECRET;
+      } else {
+        process.env.JWT_SECRET = prevSecret;
+      }
+    }
+  });
+
+  it('prevents delegated users.manage escalation, clears stale perms on role downgrade, and enforces strict token_version', async () => {
+    const clerkRes = await request(app)
+      .post('/api/v1/organizations/users')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({
+        fullName: 'Delegated User Clerk',
+        email: 'delegated.clerk@springfield.edu',
+        password: 'Password123',
+        role: 'staff',
+        modules: ['org_settings'],
+        permissions: ['users.manage'],
+      });
+    expect(clerkRes.status).toBe(201);
+    const clerkId = clerkRes.body.item.id as string;
+
+    const clerkLogin = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'delegated.clerk@springfield.edu', password: 'Password123' });
+    const clerkToken = clerkLogin.body.token as string;
+
+    // Cannot self-promote to org_admin, create org_admin, grant unheld fees perms, or touch org_admin
+    const selfPromote = await request(app)
+      .patch(`/api/v1/organizations/users/${clerkId}`)
+      .set('Authorization', `Bearer ${clerkToken}`)
+      .send({ role: 'org_admin' });
+    expect(selfPromote.status).toBe(403);
+
+    const createAdmin = await request(app)
+      .post('/api/v1/organizations/users')
+      .set('Authorization', `Bearer ${clerkToken}`)
+      .send({
+        fullName: 'Rogue Admin',
+        email: 'rogue@springfield.edu',
+        password: 'Password123',
+        role: 'org_admin',
+      });
+    expect(createAdmin.status).toBe(403);
+
+    const unheldPerm = await request(app)
+      .patch(`/api/v1/organizations/users/${clerkId}`)
+      .set('Authorization', `Bearer ${clerkToken}`)
+      .send({ modules: ['org_settings', 'fees'], permissions: ['users.manage', 'fees.payments.collect'] });
+    expect(unheldPerm.status).toBe(403);
+
+    // Role downgrade without explicit arrays resets stale permissions
+    const hrRes = await request(app)
+      .post('/api/v1/organizations/users')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({
+        fullName: 'Demote Target',
+        email: 'demote.target@springfield.edu',
+        password: 'Password123',
+        role: 'hr_manager',
+      });
+    expect(hrRes.status).toBe(201);
+    const demoteRes = await request(app)
+      .patch(`/api/v1/organizations/users/${hrRes.body.item.id}`)
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ role: 'staff' });
+    expect(demoteRes.status).toBe(200);
+    expect(demoteRes.body.item.permissions).toEqual([]);
+
+    // JWT missing `tv` claim must be rejected strictly
+    const legacyToken = jwt.sign(
+      { sub: clerkId, role: 'staff', organizationId: 'org-sps' },
+      env.jwtSecret,
+      { expiresIn: '1h' },
+    );
+    const legacyCheck = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${legacyToken}`);
+    expect(legacyCheck.status).toBe(401);
+  });
+
+  it('enforces granular RBAC across dashboard, notifications, employees, students, timetable, admissions & cross-tenant FKs', async () => {
+    const zeroUser = await request(app)
+      .post('/api/v1/organizations/users')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({
+        fullName: 'Zero Perms User',
+        email: 'zero.perms@springfield.edu',
+        password: 'Password123',
+        role: 'staff',
+        modules: [],
+        permissions: [],
+      });
+    expect(zeroUser.status).toBe(201);
+    const zeroToken = (
+      await request(app).post('/api/v1/auth/login').send({ email: 'zero.perms@springfield.edu', password: 'Password123' })
+    ).body.token as string;
+
+    // Generate broadcast fee reminder & verify zero-perm user cannot read it, while admin read state is per-user
+    await request(app)
+      .post('/api/v1/communications/fee-reminders')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ channel: 'in_app' });
+    await request(app)
+      .post('/api/v1/communications/notices')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ title: 'Campus Holiday', body: 'Closed tomorrow for maintenance.' });
+
+    const zeroDash = await request(app).get('/api/v1/dashboard/summary').set('Authorization', `Bearer ${zeroToken}`);
+    expect(zeroDash.status).toBe(200);
+    expect(zeroDash.body.kpis.feeCollected).toBeNull();
+    expect(zeroDash.body.admissionFunnel).toEqual([]);
+
+    const zeroNotifs = await request(app).get('/api/v1/communications/notifications').set('Authorization', `Bearer ${zeroToken}`);
+    expect(zeroNotifs.status).toBe(200);
+    expect(zeroNotifs.body.items.some((n: { category: string }) => n.category === 'fee_reminder')).toBe(false);
+    const noticeNotif = zeroNotifs.body.items.find((n: { category: string }) => n.category === 'notice');
+    expect(noticeNotif).toBeTruthy();
+
+    await request(app)
+      .patch(`/api/v1/communications/notifications/${noticeNotif.id}/read`)
+      .set('Authorization', `Bearer ${zeroToken}`);
+    const adminNotifs = await request(app).get('/api/v1/communications/notifications').set('Authorization', `Bearer ${spsAdminToken}`);
+    const sameNoticeForAdmin = adminNotifs.body.items.find((n: { id: string }) => n.id === noticeNotif.id);
+    expect(sameNoticeForAdmin.is_read).toBe(0);
+
+    const zeroAcad = await request(app).get('/api/v1/academics/programs').set('Authorization', `Bearer ${zeroToken}`);
+    expect(zeroAcad.status).toBe(403);
+
+    // Doc clerk cannot see payroll/bank on employee detail; attendance viewer cannot dump student fee invoices
+    await request(app)
+      .post('/api/v1/organizations/users')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({
+        fullName: 'Scoped Doc Att',
+        email: 'scoped.doc@springfield.edu',
+        password: 'Password123',
+        role: 'staff',
+        modules: ['hr', 'students'],
+        permissions: ['employees.documents.view', 'attendance.students.view'],
+      });
+    const scopedToken = (
+      await request(app).post('/api/v1/auth/login').send({ email: 'scoped.doc@springfield.edu', password: 'Password123' })
+    ).body.token as string;
+
+    const empDetail = await request(app).get('/api/v1/employees/emp-sps-1').set('Authorization', `Bearer ${scopedToken}`);
+    expect(empDetail.status).toBe(200);
+    expect(empDetail.body.salaryStructure).toBeNull();
+    expect(empDetail.body.employee.bank_name).toBeUndefined();
+    expect(empDetail.body.payslips).toEqual([]);
+
+    const stuDetailDenied = await request(app).get('/api/v1/students/stu-sps-1').set('Authorization', `Bearer ${scopedToken}`);
+    expect(stuDetailDenied.status).toBe(403);
+
+    // Cross-tenant references rejected
+    const crossInq = await request(app)
+      .post('/api/v1/admissions/inquiries')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ applicantName: 'Cross Tenant', phone: '9876543210', targetProgramId: 'prg-ucer-cse' });
+    expect(crossInq.status).toBe(404);
+
+    // timetable.manage works for scheduling, and fee defaulters ignore future non-overdue invoices
+    await request(app)
+      .post('/api/v1/organizations/users')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({
+        fullName: 'TT User',
+        email: 'tt.perm@springfield.edu',
+        password: 'Password123',
+        role: 'staff',
+        modules: ['academics'],
+        permissions: ['academics.view', 'timetable.manage'],
+      });
+    const ttToken = (
+      await request(app).post('/api/v1/auth/login').send({ email: 'tt.perm@springfield.edu', password: 'Password123' })
+    ).body.token as string;
+    const slotRes = await request(app)
+      .post('/api/v1/academics/timetable')
+      .set('Authorization', `Bearer ${ttToken}`)
+      .send({
+        sessionId: 'ses-sps-2026',
+        cohortId: 'coh-sps-9a',
+        subjectId: 'sub-sps-math',
+        dayOfWeek: 'Sat',
+        startTime: '15:00',
+        endTime: '16:00',
+        roomNo: 'Lab-2',
+      });
+    expect(slotRes.status).toBe(201);
+
+    const tinyInv = await request(app)
+      .post('/api/v1/fees/invoices')
+      .set('Authorization', `Bearer ${spsAccToken}`)
+      .send({ studentId: 'stu-sps-1', title: 'Tiny', dueDate: '2099-01-01', totalAmount: 0.004 });
+    expect(tinyInv.status).toBe(400);
+
+    const futureInv = await request(app)
+      .post('/api/v1/fees/invoices')
+      .set('Authorization', `Bearer ${spsAccToken}`)
+      .send({ studentId: 'stu-sps-1', title: 'Future Fee', dueDate: '2099-01-01', totalAmount: 2500 });
+    expect(futureInv.status).toBe(201);
+    const defaulters = await request(app).get('/api/v1/fees/defaulters').set('Authorization', `Bearer ${spsAccToken}`);
+    expect(defaulters.body.items.some((d: { id: string }) => d.id === futureInv.body.item.id)).toBe(false);
+
+    // File-first multipart upload still routes into <orgId>/<entityType>/<entityId>
+    const fileFirst = await request(app)
+      .post('/api/v1/documents/upload')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .attach('file', Buffer.from('%PDF-1.4\n%Order\n'), {
+        filename: 'ordered.pdf',
+        contentType: 'application/pdf',
+      })
+      .field('entityType', 'student')
+      .field('entityId', 'stu-sps-1')
+      .field('docType', 'id_proof')
+      .field('title', 'Field Order Test');
+    expect(fileFirst.status).toBe(201);
+    expect(fileFirst.body.item.stored_path).toContain(path.join('org-sps', 'student', 'stu-sps-1'));
+  });
+
+  it('prevents leave quota overspend & overlap, blocks /auth/me on suspended orgs, and preserves preset modules on partial PATCH', async () => {
+    // 1. Overlapping leaves & pending-quota overspend blocked
+    const ltRes = await request(app)
+      .get('/api/v1/hr/leave-types')
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    const paidType = (ltRes.body.items as Array<{ id: string; is_paid: number; annual_quota: number }>).find(
+      (t) => t.is_paid === 1,
+    )!;
+    const empRes = await request(app).get('/api/v1/employees').set('Authorization', `Bearer ${spsAdminToken}`);
+    const empId = empRes.body.items[0].id as string;
+
+    const firstLeave = await request(app)
+      .post('/api/v1/hr/leaves')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({
+        employeeId: empId,
+        leaveTypeId: paidType.id,
+        startDate: '2026-11-01',
+        endDate: '2026-11-05',
+        daysCount: 5,
+        reason: 'Annual leave',
+      });
+    expect(firstLeave.status).toBe(201);
+
+    const overlapLeave = await request(app)
+      .post('/api/v1/hr/leaves')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({
+        employeeId: empId,
+        leaveTypeId: paidType.id,
+        startDate: '2026-11-03',
+        endDate: '2026-11-06',
+        daysCount: 4,
+        reason: 'Overlap test',
+      });
+    expect(overlapLeave.status).toBe(409);
+
+    // Exhaust remaining quota via pending requests -> next request exceeding quota is rejected
+    const remaining = Math.max(0, paidType.annual_quota - 5);
+    if (remaining > 0) {
+      const exceedLeave = await request(app)
+        .post('/api/v1/hr/leaves')
+        .set('Authorization', `Bearer ${spsAdminToken}`)
+        .send({
+          employeeId: empId,
+          leaveTypeId: paidType.id,
+          startDate: '2026-12-01',
+          endDate: '2026-12-15',
+          daysCount: Math.min(15, remaining + 1),
+          reason: 'Quota overspend',
+        });
+      expect(exceedLeave.status).toBe(400);
+    }
+
+    // 2. Unpaired admin fields on POST /organizations rejected
+    const unpaired = await request(app)
+      .post('/api/v1/organizations')
+      .set('Authorization', `Bearer ${superToken}`)
+      .send({
+        name: 'Broken Org',
+        code: 'BRK',
+        crmTitle: 'Broken CRM',
+        institutionType: 'school',
+        adminEmail: 'only-email@brk.edu',
+      });
+    expect(unpaired.status).toBe(400);
+
+    // 3. Partial PATCH on preset user preserves existing effective modules
+    const accList = await request(app)
+      .get('/api/v1/organizations/users?role=accountant')
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    const accId = accList.body.items[0].id as string;
+    const validPartialPatch = await request(app)
+      .patch(`/api/v1/organizations/users/${accId}`)
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ permissions: ['fees.view', 'fees.payments.collect'] });
+    expect(validPartialPatch.status).toBe(200);
+    expect(validPartialPatch.body.item.modules).toContain('fees');
+
+    // 4. GET /auth/me blocks suspended org users
+    const susp = await request(app)
+      .patch('/api/v1/organizations/org-sps')
+      .set('Authorization', `Bearer ${superToken}`)
+      .send({ status: 'suspended' });
+    expect(susp.status).toBe(200);
+
+    const meSuspended = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    expect(meSuspended.status).toBe(401);
+
+    // Restore org-sps active
+    await request(app)
+      .patch('/api/v1/organizations/org-sps')
+      .set('Authorization', `Bearer ${superToken}`)
+      .send({ status: 'active' });
+
+    // 5. PATCH /students/:id clears nullable fields with ""
+    const clearedStu = await request(app)
+      .patch('/api/v1/students/stu-sps-1')
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ email: '', rollNo: '' });
+    expect(clearedStu.status).toBe(200);
+    expect(clearedStu.body.item.email).toBeNull();
+    expect(clearedStu.body.item.roll_no).toBeNull();
+
+    // 6. Deleting in-use program/cohort returns 409
+    const progId = clearedStu.body.item.program_id as string;
+    const cohId = clearedStu.body.item.cohort_id as string;
+    const delProg = await request(app)
+      .delete(`/api/v1/academics/programs/${progId}`)
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    expect(delProg.status).toBe(409);
+    const delCoh = await request(app)
+      .delete(`/api/v1/academics/cohorts/${cohId}`)
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    expect(delCoh.status).toBe(409);
+
+    // 7. Duplicate bulk invoice generation for same structure+cohort returns 409
+    const structs = await request(app)
+      .get('/api/v1/fees/structures')
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    const structId = structs.body.items[0]?.id as string | undefined;
+    if (structId) {
+      const bulk1 = await request(app)
+        .post('/api/v1/fees/invoices/bulk-generate')
+        .set('Authorization', `Bearer ${spsAdminToken}`)
+        .send({ structureId: structId, cohortId: cohId, dueDate: '2026-12-31' });
+      expect([201, 409]).toContain(bulk1.status);
+      const bulk2 = await request(app)
+        .post('/api/v1/fees/invoices/bulk-generate')
+        .set('Authorization', `Bearer ${spsAdminToken}`)
+        .send({ structureId: structId, cohortId: cohId, dueDate: '2026-12-31' });
+      expect(bulk2.status).toBe(409);
+    }
+
+    // 8. PATCH /employees/:id clears nullable fields & deleting in-use leave type returns 409
+    const clearedEmp = await request(app)
+      .patch(`/api/v1/employees/${empId}`)
+      .set('Authorization', `Bearer ${spsAdminToken}`)
+      .send({ email: '', qualification: '' });
+    expect(clearedEmp.status).toBe(200);
+    expect(clearedEmp.body.item.email).toBeNull();
+    expect(clearedEmp.body.item.qualification).toBeNull();
+
+    const delLeaveType = await request(app)
+      .delete(`/api/v1/hr/leave-types/${paidType.id}`)
+      .set('Authorization', `Bearer ${spsAdminToken}`);
+    expect(delLeaveType.status).toBe(409);
   });
 });

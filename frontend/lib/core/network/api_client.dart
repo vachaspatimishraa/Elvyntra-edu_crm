@@ -17,6 +17,7 @@ class ApiClient {
   final Dio _dio;
   String? _token;
   String? _organizationId;
+  void Function()? onUnauthorized;
 
   ApiClient({String? baseUrl})
       : _dio = Dio(
@@ -37,6 +38,12 @@ class ApiClient {
             options.headers['X-Organization-Id'] = _organizationId;
           }
           handler.next(options);
+        },
+        onError: (err, handler) {
+          if (err.response?.statusCode == 401 && !err.requestOptions.path.contains('/auth/login')) {
+            onUnauthorized?.call();
+          }
+          handler.next(err);
         },
       ),
     );

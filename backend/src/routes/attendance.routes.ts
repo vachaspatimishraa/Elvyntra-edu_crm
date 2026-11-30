@@ -1,15 +1,21 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
+import { userHasPermission } from '../config/permissions.js';
 import { getDb, withTransaction } from '../db/connection.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requirePermission } from '../middleware/rbac.js';
 import { requireTenant } from '../middleware/tenant.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
-import { AppError, NotFoundError } from '../utils/errors.js';
+import { AppError, ForbiddenError, NotFoundError } from '../utils/errors.js';
+import { assertOrgScoped } from '../utils/validation.js';
 
 export const attendanceRouter = Router();
 attendanceRouter.use(requireAuth, requireTenant);
+
+function getLocalToday(now = new Date()): string {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
 
 // Student Attendance
 attendanceRouter.get(
@@ -17,7 +23,7 @@ attendanceRouter.get(
   requirePermission('attendance.students.view', 'attendance.students.mark'),
   asyncHandler((req, res) => {
     const cohortId = String(req.query.cohortId || '');
-    const date = String(req.query.date || new Date().toISOString().slice(0, 10));
+    const date = String(req.query.date || getLocalToday());
     const subjectKey = String(req.query.subjectId || '');
 
     if (!cohortId) {
@@ -48,11 +54,11 @@ attendanceRouter.get(
 
 attendanceRouter.post(
   '/students/bulk',
-  requirePermission('attendance.students.view', 'attendance.students.mark'),
+  requirePermission('attendance.students.mark'),
   asyncHandler((req, res) => {
     const schema = z.object({
       cohortId: z.string().min(1),
-      date: z.string().min(8),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       subjectId: z.string().optional().nullable(),
       records: z
         .array(
@@ -72,6 +78,8 @@ attendanceRouter.post(
         .get(data.cohortId, req.tenantId) as { id: string; session_id: string } | undefined;
       if (!cohort) throw new NotFoundError('Class/Semester cohort not found');
 
+      assertOrgScoped(db, 'subjects', data.subjectId, req.tenantId!, 'Subject');
+
       const subjectKey = data.subjectId || '';
       const stmt = db.prepare(`
         INSERT INTO student_attendance (
@@ -86,6 +94,7 @@ attendanceRouter.post(
       `);
 
       for (const rec of data.records) {
+        assertOrgScoped(db, 'students', rec.studentId, req.tenantId!, 'Student');
         stmt.run(
           uuidv4(),
           req.tenantId,
@@ -143,7 +152,7 @@ attendanceRouter.get(
   '/employees',
   requirePermission('attendance.employees.view', 'attendance.employees.manage'),
   asyncHandler((req, res) => {
-    const date = String(req.query.date || new Date().toISOString().slice(0, 10));
+    const date = String(req.query.date || getLocalToday());
     const items = getDb()
       .prepare(
         `SELECT e.id AS employee_id, e.employee_code, e.first_name || ' ' || e.last_name AS employee_name,
@@ -169,7 +178,7 @@ attendanceRouter.post(
   requirePermission('attendance.employees.manage'),
   asyncHandler((req, res) => {
     const schema = z.object({
-      date: z.string().min(8),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       adjustmentReason: z.string().optional(),
       records: z
         .array(
@@ -185,7 +194,7 @@ attendanceRouter.post(
         .min(1),
     });
     const data = schema.parse(req.body);
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getLocalToday();
     const adjustmentType: 'regular' | 'backdated' | 'advance' =
       data.date < today ? 'backdated' : data.date > today ? 'advance' : 'regular';
 
@@ -219,6 +228,7 @@ attendanceRouter.post(
       `);
 
       for (const r of data.records) {
+        assertOrgScoped(db, 'employees', r.employeeId, req.tenantId!, 'Employee');
         const reason = adjustmentType === 'regular' ? null : (r.adjustmentReason?.trim() || data.adjustmentReason?.trim() || null);
         stmt.run(
           uuidv4(),
@@ -248,15 +258,26 @@ attendanceRouter.post(
     const schema = z.object({
       employeeId: z.string().optional(),
       action: z.enum(['check_in', 'check_out']),
-      date: z.string().optional(),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     });
     const data = schema.parse(req.body);
     const db = getDb();
-    const date = data.date || new Date().toISOString().slice(0, 10);
-    const nowTime = new Date().toTimeString().slice(0, 5);
+    const now = new Date();
+    const localToday = getLocalToday(now);
+    const canManage = userHasPermission(req.user!, 'attendance.employees.manage');
+    const date = canManage ? (data.date || localToday) : localToday;
+    const nowTime = now.toTimeString().slice(0, 5);
 
     let empId = data.employeeId;
-    if (!empId) {
+    if (empId) {
+      const target = db
+        .prepare('SELECT id, user_id FROM employees WHERE id = ? AND organization_id = ?')
+        .get(empId, req.tenantId) as { id: string; user_id: string | null } | undefined;
+      if (!target) throw new NotFoundError('Employee not found in this organization');
+      if (!canManage && target.user_id !== req.user!.id) {
+        throw new ForbiddenError('You can only check in or out for your own employee record');
+      }
+    } else {
       const emp = db
         .prepare('SELECT id FROM employees WHERE user_id = ? AND organization_id = ?')
         .get(req.user!.id, req.tenantId) as { id: string } | undefined;
@@ -264,7 +285,20 @@ attendanceRouter.post(
       empId = emp.id;
     }
 
+    const existingAtt = db
+      .prepare(
+        'SELECT status, check_in_time, check_out_time FROM employee_attendance WHERE organization_id = ? AND employee_id = ? AND attendance_date = ?',
+      )
+      .get(req.tenantId, empId, date) as { status: string; check_in_time: string | null; check_out_time: string | null } | undefined;
+
     if (data.action === 'check_in') {
+      if (!canManage && existingAtt && ['on_leave', 'holiday', 'absent'].includes(existingAtt.status)) {
+        throw new AppError(
+          `Cannot check in over an HR-recorded ${existingAtt.status.replace('_', ' ')} status`,
+          400,
+          'ATTENDANCE_LOCKED',
+        );
+      }
       db.prepare(`
         INSERT INTO employee_attendance (id, organization_id, employee_id, attendance_date, status, check_in_time, marked_by)
         VALUES (?, ?, ?, ?, 'present', ?, ?)
@@ -272,6 +306,12 @@ attendanceRouter.post(
         DO UPDATE SET check_in_time = COALESCE(employee_attendance.check_in_time, excluded.check_in_time), status = 'present'
       `).run(uuidv4(), req.tenantId, empId, date, nowTime, req.user!.id);
     } else {
+      if (!existingAtt || !existingAtt.check_in_time) {
+        throw new AppError('Cannot check out before checking in for this date', 400, 'NOT_CHECKED_IN');
+      }
+      if (!canManage && existingAtt.check_out_time) {
+        throw new AppError('You have already checked out for this date', 400, 'ALREADY_CHECKED_OUT');
+      }
       db.prepare(`
         UPDATE employee_attendance SET check_out_time = ?
         WHERE organization_id = ? AND employee_id = ? AND attendance_date = ?
@@ -291,8 +331,10 @@ attendanceRouter.get(
   requirePermission('attendance.employees.view', 'attendance.employees.manage'),
   asyncHandler((req, res) => {
     const now = new Date();
-    const month = Number(req.query.month || now.getMonth() + 1);
-    const year = Number(req.query.year || now.getFullYear());
+    const monthRaw = Number(req.query.month || now.getMonth() + 1);
+    const yearRaw = Number(req.query.year || now.getFullYear());
+    const month = Number.isInteger(monthRaw) && monthRaw >= 1 && monthRaw <= 12 ? monthRaw : now.getMonth() + 1;
+    const year = Number.isInteger(yearRaw) && yearRaw >= 2000 && yearRaw <= 2100 ? yearRaw : now.getFullYear();
     const ymPrefix = `${year}-${String(month).padStart(2, '0')}`;
 
     const items = getDb()
@@ -344,7 +386,7 @@ attendanceRouter.get(
     const year = req.query.year ? Number(req.query.year) : null;
     const params: unknown[] = [req.tenantId, req.params.employeeId];
     let dateFilter = '';
-    if (month && year) {
+    if (month && year && Number.isInteger(month) && month >= 1 && month <= 12 && Number.isInteger(year)) {
       dateFilter = ' AND substr(attendance_date, 1, 7) = ?';
       params.push(`${year}-${String(month).padStart(2, '0')}`);
     }

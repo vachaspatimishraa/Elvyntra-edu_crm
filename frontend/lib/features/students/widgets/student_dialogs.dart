@@ -85,243 +85,205 @@ class StudentDialogs {
                   : (cohortOptions.isNotEmpty ? '${cohortOptions.first['id']}' : null);
 
           return AlertDialog(
+            insetPadding: AppResponsive.dialogInsetPadding(ctx),
             title: Text(isEdit ? 'Edit Student Details' : 'Admit New Student'),
-            content: SizedBox(
-              width: 580,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(child: TextField(controller: first, decoration: const InputDecoration(labelText: 'First Name *'))),
-                        const SizedBox(width: 10),
-                        Expanded(child: TextField(controller: last, decoration: const InputDecoration(labelText: 'Last Name *'))),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    Text('Academic & Enrollment Details', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        if (sessions.isNotEmpty)
-                          Expanded(
-                            child: DropdownButtonFormField<String>(
-                              initialValue: sessionId,
-                              decoration: const InputDecoration(labelText: 'Academic Session'),
-                              items: sessions
-                                  .map((s) => DropdownMenuItem(value: '${s['id']}', child: Text('${s['name']}')))
-                                  .toList(),
-                              onChanged: (v) => setS(() => sessionId = v),
-                            ),
-                          ),
-                        if (sessions.isNotEmpty) const SizedBox(width: 10),
-                        Expanded(
-                          child: DatePickerField(
-                            controller: admissionDate,
-                            labelText: 'Admission Date',
-                            firstDate: DateTime(2000),
-                            lastDate: DateTime(2100),
-                          ),
+            content: AppResponsive.alertContent(
+              ctx,
+              maxWidth: 580,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ResponsiveFormRow(
+                    children: [
+                      TextField(controller: first, decoration: const InputDecoration(labelText: 'First Name *')),
+                      TextField(controller: last, decoration: const InputDecoration(labelText: 'Last Name *')),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Text('Academic & Enrollment Details', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 8),
+                  ResponsiveFormRow(
+                    children: [
+                      if (sessions.isNotEmpty)
+                        DropdownButtonFormField<String>(
+                          initialValue: sessionId,
+                          isExpanded: true,
+                          decoration: const InputDecoration(labelText: 'Academic Session'),
+                          items: sessions
+                              .map((s) => DropdownMenuItem(value: '${s['id']}', child: Text('${s['name']}', overflow: TextOverflow.ellipsis)))
+                              .toList(),
+                          onChanged: (v) => setS(() => sessionId = v),
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        if (programs.isNotEmpty)
-                          Expanded(
-                            child: DropdownButtonFormField<String>(
-                              initialValue: programId,
-                              decoration: InputDecoration(labelText: vocab.programLabel),
-                              items: programs
-                                  .map((p) => DropdownMenuItem(value: '${p['id']}', child: Text('${p['name']}')))
-                                  .toList(),
-                              onChanged: (v) => setS(() {
-                                programId = v;
-                                final matching = cohorts.where((c) => '${c['program_id']}' == v).toList();
-                                if (matching.isNotEmpty) {
-                                  cohortId = '${matching.first['id']}';
-                                }
-                              }),
-                            ),
-                          ),
-                        if (programs.isNotEmpty && cohortOptions.isNotEmpty) const SizedBox(width: 10),
-                        if (cohortOptions.isNotEmpty)
-                          Expanded(
-                            child: DropdownButtonFormField<String>(
-                              initialValue: effectiveCohortId,
-                              decoration: InputDecoration(labelText: vocab.cohortLabel),
-                              items: cohortOptions
-                                  .map((c) => DropdownMenuItem(value: '${c['id']}', child: Text('${c['name']}')))
-                                  .toList(),
-                              onChanged: (v) => setS(() => cohortId = v),
-                            ),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: academicYear,
-                            decoration: const InputDecoration(
-                              labelText: 'Year / Class Level',
-                              hintText: 'e.g. 1st Year, Class 10',
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: TextField(
-                            controller: semester,
-                            decoration: const InputDecoration(
-                              labelText: 'Semester / Term',
-                              hintText: 'e.g. Semester 1, Term 2',
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: admissionNo,
-                            decoration: const InputDecoration(
-                              labelText: 'Admission No.',
-                              hintText: 'Auto-generated if empty',
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(child: TextField(controller: rollNo, decoration: const InputDecoration(labelText: 'Roll No.'))),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: DatePickerField(
-                            controller: dob,
-                            labelText: 'Date of Birth',
-                            firstDate: DateTime(1950),
-                            lastDate: DateTime.now(),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: DropdownButtonFormField<String>(
-                            initialValue: gender,
-                            decoration: const InputDecoration(labelText: 'Gender'),
-                            items: const [
-                              DropdownMenuItem(value: 'Male', child: Text('Male')),
-                              DropdownMenuItem(value: 'Female', child: Text('Female')),
-                              DropdownMenuItem(value: 'Other', child: Text('Other')),
-                            ],
-                            onChanged: (v) => setS(() => gender = v ?? gender),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: TextField(
-                            controller: bloodGroup,
-                            decoration: const InputDecoration(labelText: 'Blood Group', hintText: 'O+'),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(child: TextField(controller: phone, decoration: const InputDecoration(labelText: 'Student Phone'))),
-                        const SizedBox(width: 10),
-                        Expanded(child: TextField(controller: email, decoration: const InputDecoration(labelText: 'Student Email'))),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(child: TextField(controller: govId, decoration: const InputDecoration(labelText: 'Gov ID / Aadhar No.'))),
-                        if (isEdit) ...[
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: DropdownButtonFormField<String>(
-                              initialValue: status,
-                              decoration: const InputDecoration(labelText: 'Status'),
-                              items: const [
-                                DropdownMenuItem(value: 'active', child: Text('Active')),
-                                DropdownMenuItem(value: 'alumni', child: Text('Alumni')),
-                                DropdownMenuItem(value: 'transferred', child: Text('Transferred')),
-                                DropdownMenuItem(value: 'suspended', child: Text('Suspended')),
-                              ],
-                              onChanged: (v) => setS(() => status = v ?? status),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    Text('Address Details', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: address,
-                      maxLines: 2,
-                      decoration: const InputDecoration(labelText: 'Street / House Address'),
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(child: TextField(controller: city, decoration: const InputDecoration(labelText: 'City'))),
-                        const SizedBox(width: 10),
-                        Expanded(child: TextField(controller: stateCtrl, decoration: const InputDecoration(labelText: 'State'))),
-                        const SizedBox(width: 10),
-                        Expanded(child: TextField(controller: postalCode, decoration: const InputDecoration(labelText: 'PIN / Postal Code'))),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    Text('Previous Academic Record', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(
-                          flex: 2,
-                          child: TextField(controller: prevInst, decoration: const InputDecoration(labelText: 'Previous School / College')),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(child: TextField(controller: prevScore, decoration: const InputDecoration(labelText: 'Score / %'))),
-                      ],
-                    ),
-                    if (!isEdit) ...[
-                      const SizedBox(height: 14),
-                      Text('Primary Parent / Guardian', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
-                      const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          Expanded(
-                            flex: 2,
-                            child: TextField(controller: guardianName, decoration: const InputDecoration(labelText: 'Guardian Name')),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: TextField(controller: guardianRelation, decoration: const InputDecoration(labelText: 'Relation')),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Expanded(child: TextField(controller: guardianPhone, decoration: const InputDecoration(labelText: 'Guardian Phone'))),
-                          const SizedBox(width: 10),
-                          Expanded(child: TextField(controller: guardianEmail, decoration: const InputDecoration(labelText: 'Guardian Email'))),
-                        ],
+                      DatePickerField(
+                        controller: admissionDate,
+                        labelText: 'Admission Date',
+                        firstDate: DateTime(2000),
+                        lastDate: DateTime(2100),
                       ),
                     ],
+                  ),
+                  const SizedBox(height: 10),
+                  ResponsiveFormRow(
+                    children: [
+                      if (programs.isNotEmpty)
+                        DropdownButtonFormField<String>(
+                          initialValue: programId,
+                          isExpanded: true,
+                          decoration: InputDecoration(labelText: vocab.programLabel),
+                          items: programs
+                              .map((p) => DropdownMenuItem(value: '${p['id']}', child: Text('${p['name']}', overflow: TextOverflow.ellipsis)))
+                              .toList(),
+                          onChanged: (v) => setS(() {
+                            programId = v;
+                            final matching = cohorts.where((c) => '${c['program_id']}' == v).toList();
+                            if (matching.isNotEmpty) {
+                              cohortId = '${matching.first['id']}';
+                            }
+                          }),
+                        ),
+                      if (cohortOptions.isNotEmpty)
+                        DropdownButtonFormField<String>(
+                          initialValue: effectiveCohortId,
+                          isExpanded: true,
+                          decoration: InputDecoration(labelText: vocab.cohortLabel),
+                          items: cohortOptions
+                              .map((c) => DropdownMenuItem(value: '${c['id']}', child: Text('${c['name']}', overflow: TextOverflow.ellipsis)))
+                              .toList(),
+                          onChanged: (v) => setS(() => cohortId = v),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  ResponsiveFormRow(
+                    children: [
+                      TextField(
+                        controller: academicYear,
+                        decoration: const InputDecoration(
+                          labelText: 'Year / Class Level',
+                          hintText: 'e.g. 1st Year, Class 10',
+                        ),
+                      ),
+                      TextField(
+                        controller: semester,
+                        decoration: const InputDecoration(
+                          labelText: 'Semester / Term',
+                          hintText: 'e.g. Semester 1, Term 2',
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  ResponsiveFormRow(
+                    children: [
+                      TextField(
+                        controller: admissionNo,
+                        decoration: const InputDecoration(
+                          labelText: 'Admission No.',
+                          hintText: 'Auto-generated if empty',
+                        ),
+                      ),
+                      TextField(controller: rollNo, decoration: const InputDecoration(labelText: 'Roll No.')),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  ResponsiveFormRow(
+                    children: [
+                      DatePickerField(
+                        controller: dob,
+                        labelText: 'Date of Birth',
+                        firstDate: DateTime(1950),
+                        lastDate: DateTime.now(),
+                      ),
+                      DropdownButtonFormField<String>(
+                        initialValue: gender,
+                        isExpanded: true,
+                        decoration: const InputDecoration(labelText: 'Gender'),
+                        items: const [
+                          DropdownMenuItem(value: 'Male', child: Text('Male')),
+                          DropdownMenuItem(value: 'Female', child: Text('Female')),
+                          DropdownMenuItem(value: 'Other', child: Text('Other')),
+                        ],
+                        onChanged: (v) => setS(() => gender = v ?? gender),
+                      ),
+                      TextField(
+                        controller: bloodGroup,
+                        decoration: const InputDecoration(labelText: 'Blood Group', hintText: 'O+'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  ResponsiveFormRow(
+                    children: [
+                      TextField(controller: phone, decoration: const InputDecoration(labelText: 'Student Phone')),
+                      TextField(controller: email, decoration: const InputDecoration(labelText: 'Student Email')),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  ResponsiveFormRow(
+                    children: [
+                      TextField(controller: govId, decoration: const InputDecoration(labelText: 'Gov ID / Aadhar No.')),
+                      if (isEdit)
+                        DropdownButtonFormField<String>(
+                          initialValue: status,
+                          isExpanded: true,
+                          decoration: const InputDecoration(labelText: 'Status'),
+                          items: const [
+                            DropdownMenuItem(value: 'active', child: Text('Active')),
+                            DropdownMenuItem(value: 'alumni', child: Text('Alumni')),
+                            DropdownMenuItem(value: 'transferred', child: Text('Transferred')),
+                            DropdownMenuItem(value: 'suspended', child: Text('Suspended')),
+                          ],
+                          onChanged: (v) => setS(() => status = v ?? status),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Text('Address Details', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: address,
+                    maxLines: 2,
+                    decoration: const InputDecoration(labelText: 'Street / House Address'),
+                  ),
+                  const SizedBox(height: 10),
+                  ResponsiveFormRow(
+                    children: [
+                      TextField(controller: city, decoration: const InputDecoration(labelText: 'City')),
+                      TextField(controller: stateCtrl, decoration: const InputDecoration(labelText: 'State')),
+                      TextField(controller: postalCode, decoration: const InputDecoration(labelText: 'PIN / Postal Code')),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Text('Previous Academic Record', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 8),
+                  ResponsiveFormRow(
+                    flexes: const [2, 1],
+                    children: [
+                      TextField(controller: prevInst, decoration: const InputDecoration(labelText: 'Previous School / College')),
+                      TextField(controller: prevScore, decoration: const InputDecoration(labelText: 'Score / %')),
+                    ],
+                  ),
+                  if (!isEdit) ...[
+                    const SizedBox(height: 14),
+                    Text('Primary Parent / Guardian', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 8),
+                    ResponsiveFormRow(
+                      flexes: const [2, 1],
+                      children: [
+                        TextField(controller: guardianName, decoration: const InputDecoration(labelText: 'Guardian Name')),
+                        TextField(controller: guardianRelation, decoration: const InputDecoration(labelText: 'Relation')),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    ResponsiveFormRow(
+                      children: [
+                        TextField(controller: guardianPhone, decoration: const InputDecoration(labelText: 'Guardian Phone')),
+                        TextField(controller: guardianEmail, decoration: const InputDecoration(labelText: 'Guardian Email')),
+                      ],
+                    ),
                   ],
-                ),
+                ],
               ),
             ),
             actions: [
@@ -405,9 +367,11 @@ class StudentDialogs {
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
+        insetPadding: AppResponsive.dialogInsetPadding(ctx),
         title: const Text('Add Parent / Guardian'),
-        content: SizedBox(
-          width: 400,
+        content: AppResponsive.alertContent(
+          ctx,
+          maxWidth: 400,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -459,10 +423,11 @@ class StudentDialogs {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
+        insetPadding: AppResponsive.dialogInsetPadding(ctx),
         title: const Text('Delete Student?'),
         content: Text(
           'Are you sure you want to permanently delete $fullName${admNo.isNotEmpty ? ' ($admNo)' : ''}? '
-          'This will also remove their guardians, documents, attendance, fee invoices, and exam records.',
+          'This will also remove their guardians, documents, attendance, and fee invoices.',
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
@@ -502,7 +467,6 @@ class StudentDialogs {
     final guardians = ((res['guardians'] as List?) ?? []).cast<Map<String, dynamic>>();
     final invoices = ((res['invoices'] as List?) ?? []).cast<Map<String, dynamic>>();
     final att = (res['attendanceSummary'] as Map<String, dynamic>?) ?? {};
-    final marks = ((res['examMarks'] as List?) ?? []).cast<Map<String, dynamic>>();
 
     final addressLine = [
       stu['address'],
@@ -515,188 +479,196 @@ class StudentDialogs {
 
     await showDialog<void>(
       context: context,
-      builder: (ctx) => Dialog(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 840, maxHeight: 700),
-          child: DefaultTabController(
-            length: 4,
-            child: Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
-                  child: Row(
-                    children: [
-                      const CircleAvatar(radius: 22, child: Icon(Icons.person)),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text('${stu['first_name']} ${stu['last_name']}',
-                                style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700)),
-                            Text(
-                              '${stu['admission_no']} • Roll: ${stu['roll_no'] ?? '-'} • ${stu['program_name'] ?? '-'} • ${stu['cohort_name'] ?? '-'}',
-                            ),
-                          ],
-                        ),
-                      ),
-                      StatusBadge('${stu['status']}'),
-                      if (canManage) ...[
-                        const SizedBox(width: 8),
-                        OutlinedButton.icon(
-                          onPressed: () async {
-                            final changed = await openStudentFormDialog(
-                              context: context,
-                              ref: ref,
-                              programs: programs,
-                              cohorts: cohorts,
-                              existing: stu,
-                              onChanged: onChanged,
-                            );
-                            if (changed && ctx.mounted) {
-                              reopenAfterEdit = true;
-                              Navigator.pop(ctx);
-                            }
-                          },
-                          icon: const Icon(Icons.edit_outlined, size: 17),
-                          label: const Text('Edit Details'),
-                        ),
-                        const SizedBox(width: 6),
-                        OutlinedButton.icon(
-                          style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFFB91C1C)),
-                          onPressed: () async {
-                            final deleted = await confirmAndDeleteStudent(
-                              context: context,
-                              ref: ref,
-                              student: stu,
-                              onChanged: onChanged,
-                            );
-                            if (deleted && ctx.mounted) {
-                              Navigator.pop(ctx);
-                            }
-                          },
-                          icon: const Icon(Icons.delete_outline, size: 17),
-                          label: const Text('Delete'),
-                        ),
-                      ],
-                      IconButton(onPressed: () => Navigator.pop(ctx), icon: const Icon(Icons.close)),
-                    ],
-                  ),
-                ),
-                const TabBar(
-                  tabs: [
-                    Tab(text: 'Profile & Guardians'),
-                    Tab(text: 'Documents'),
-                    Tab(text: 'Fees'),
-                    Tab(text: 'Attendance & Exams'),
-                  ],
-                ),
-                Expanded(
-                  child: TabBarView(
-                    children: [
-                      ListView(
-                        padding: const EdgeInsets.all(20),
-                        children: [
-                          ListTile(
-                            title: const Text('Academic & Enrollment'),
-                            subtitle: Text(
-                              '${auth.vocab.programLabel}: ${stu['program_name'] ?? '-'} • '
-                              '${auth.vocab.cohortLabel}: ${stu['cohort_name'] ?? '-'} • '
-                              'Session: ${stu['session_name'] ?? '-'}\n'
-                              'Year: ${stu['academic_year'] ?? '-'} • Semester / Term: ${stu['semester'] ?? '-'}\n'
-                              'Admission No.: ${stu['admission_no'] ?? '-'} • Roll No.: ${stu['roll_no'] ?? '-'} • Admission Date: ${stu['admission_date'] ?? '-'}',
-                            ),
-                          ),
-                          const Divider(),
-                          ListTile(title: const Text('Email'), subtitle: Text('${stu['email'] ?? '-'}')),
-                          ListTile(title: const Text('Phone'), subtitle: Text('${stu['phone'] ?? '-'}')),
-                          ListTile(
-                            title: const Text('Personal Details'),
-                            subtitle: Text(
-                              'DOB: ${stu['dob'] ?? '-'} • Gender: ${stu['gender'] ?? '-'} • Blood Group: ${stu['blood_group'] ?? '-'} • Gov ID: ${stu['gov_id_number'] ?? '-'}',
-                            ),
-                          ),
-                          ListTile(
-                            title: const Text('Address'),
-                            subtitle: Text(addressLine.isEmpty ? '-' : addressLine),
-                          ),
-                          ListTile(
-                            title: const Text('Previous Institution'),
-                            subtitle: Text('${stu['previous_institution'] ?? '-'} (${stu['previous_score'] ?? '-'})'),
-                          ),
-                          const Divider(),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      builder: (ctx) => ResponsiveDialogShell(
+        maxWidth: 840,
+        maxHeight: 700,
+        child: DefaultTabController(
+          length: 4,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 10, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const CircleAvatar(radius: 20, child: Icon(Icons.person)),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text('Guardians', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
-                              if (canManage)
-                                TextButton.icon(
-                                  onPressed: () async {
-                                    await _addGuardianDialog(context, ref, studentId);
-                                    if (ctx.mounted) {
-                                      reopenAfterEdit = true;
-                                      Navigator.pop(ctx);
-                                    }
-                                  },
-                                  icon: const Icon(Icons.person_add_alt_1, size: 17),
-                                  label: const Text('Add Guardian'),
-                                ),
+                              Text(
+                                '${stu['first_name']} ${stu['last_name']}',
+                                style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                              ),
+                              Text(
+                                '${stu['admission_no']} • Roll: ${stu['roll_no'] ?? '-'} • ${stu['program_name'] ?? '-'} • ${stu['cohort_name'] ?? '-'}',
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
                             ],
                           ),
-                          ...guardians.map((g) => ListTile(
-                                title: Text('${g['full_name']} (${g['relation']})'),
-                                subtitle: Text('${g['phone']} • ${g['email'] ?? ''} ${g['occupation'] != null ? '• ${g['occupation']}' : ''}'),
-                              )),
-                        ],
-                      ),
-                      SingleChildScrollView(
-                        padding: const EdgeInsets.all(20),
-                        child: DocumentManagerWidget(
-                          entityType: 'student',
-                          entityId: studentId,
-                          canUpload: auth.user?.canManageStudentDocs == true,
-                          canVerify: auth.user?.canVerifyStudentDocs == true,
                         ),
-                      ),
-                      ListView(
-                        padding: const EdgeInsets.all(20),
-                        children: invoices.isEmpty
-                            ? [const EmptyState(icon: Icons.receipt_long, message: 'No fee invoices assigned.')]
-                            : invoices
-                                .map((inv) => Card(
-                                      margin: const EdgeInsets.only(bottom: 8),
-                                      child: ListTile(
-                                        title: Text('${inv['invoice_no']} — ${inv['title']}'),
-                                        subtitle: Text('Total: ${formatCurrency(inv['total_amount'] as num?)} • Paid: ${formatCurrency(inv['paid_amount'] as num?)} • Due: ${inv['due_date']}'),
-                                        trailing: StatusBadge('${inv['status']}'),
-                                      ),
-                                    ))
-                                .toList(),
-                      ),
-                      ListView(
-                        padding: const EdgeInsets.all(20),
-                        children: [
-                          Card(
-                            child: ListTile(
-                              leading: const Icon(Icons.fact_check_outlined),
-                              title: const Text('Attendance Summary'),
-                              subtitle: Text('Attended ${att['attended_days'] ?? 0} of ${att['total_days'] ?? 0} recorded sessions (Absent: ${att['absent_days'] ?? 0})'),
-                            ),
+                        IconButton(onPressed: () => Navigator.pop(ctx), icon: const Icon(Icons.close)),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        StatusBadge('${stu['status']}'),
+                        if (canManage) ...[
+                          OutlinedButton.icon(
+                            onPressed: () async {
+                              final changed = await openStudentFormDialog(
+                                context: context,
+                                ref: ref,
+                                programs: programs,
+                                cohorts: cohorts,
+                                existing: stu,
+                                onChanged: onChanged,
+                              );
+                              if (changed && ctx.mounted) {
+                                reopenAfterEdit = true;
+                                Navigator.pop(ctx);
+                              }
+                            },
+                            icon: const Icon(Icons.edit_outlined, size: 17),
+                            label: const Text('Edit Details'),
                           ),
-                          const SizedBox(height: 12),
-                          Text('Exam Marks', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
-                          ...marks.map((m) => ListTile(
-                                title: Text('${m['exam_name']} — ${m['subject_name']}'),
-                                subtitle: Text('Obtained: ${m['marks_obtained']} / ${m['max_marks'] ?? 100}'),
-                                trailing: StatusBadge('${m['grade']}'),
-                              )),
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFFB91C1C)),
+                            onPressed: () async {
+                              final deleted = await confirmAndDeleteStudent(
+                                context: context,
+                                ref: ref,
+                                student: stu,
+                                onChanged: onChanged,
+                              );
+                              if (deleted && ctx.mounted) {
+                                Navigator.pop(ctx);
+                              }
+                            },
+                            icon: const Icon(Icons.delete_outline, size: 17),
+                            label: const Text('Delete'),
+                          ),
                         ],
-                      ),
-                    ],
-                  ),
+                      ],
+                    ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+              const TabBar(
+                isScrollable: true,
+                tabAlignment: TabAlignment.start,
+                tabs: [
+                  Tab(text: 'Profile & Guardians'),
+                  Tab(text: 'Documents'),
+                  Tab(text: 'Fees'),
+                  Tab(text: 'Attendance'),
+                ],
+              ),
+              Expanded(
+                child: TabBarView(
+                  children: [
+                    ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        ListTile(
+                          title: const Text('Academic & Enrollment'),
+                          subtitle: Text(
+                            '${auth.vocab.programLabel}: ${stu['program_name'] ?? '-'} • '
+                            '${auth.vocab.cohortLabel}: ${stu['cohort_name'] ?? '-'} • '
+                            'Session: ${stu['session_name'] ?? '-'}\n'
+                            'Year: ${stu['academic_year'] ?? '-'} • Semester / Term: ${stu['semester'] ?? '-'}\n'
+                            'Admission No.: ${stu['admission_no'] ?? '-'} • Roll No.: ${stu['roll_no'] ?? '-'} • Admission Date: ${stu['admission_date'] ?? '-'}',
+                          ),
+                        ),
+                        const Divider(),
+                        ListTile(title: const Text('Email'), subtitle: Text('${stu['email'] ?? '-'}')),
+                        ListTile(title: const Text('Phone'), subtitle: Text('${stu['phone'] ?? '-'}')),
+                        ListTile(
+                          title: const Text('Personal Details'),
+                          subtitle: Text(
+                            'DOB: ${stu['dob'] ?? '-'} • Gender: ${stu['gender'] ?? '-'} • Blood Group: ${stu['blood_group'] ?? '-'} • Gov ID: ${stu['gov_id_number'] ?? '-'}',
+                          ),
+                        ),
+                        ListTile(
+                          title: const Text('Address'),
+                          subtitle: Text(addressLine.isEmpty ? '-' : addressLine),
+                        ),
+                        ListTile(
+                          title: const Text('Previous Institution'),
+                          subtitle: Text('${stu['previous_institution'] ?? '-'} (${stu['previous_score'] ?? '-'})'),
+                        ),
+                        const Divider(),
+                        Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 8,
+                          children: [
+                            Text('Guardians', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                            if (canManage)
+                              TextButton.icon(
+                                onPressed: () async {
+                                  await _addGuardianDialog(context, ref, studentId);
+                                  if (ctx.mounted) {
+                                    reopenAfterEdit = true;
+                                    Navigator.pop(ctx);
+                                  }
+                                },
+                                icon: const Icon(Icons.person_add_alt_1, size: 17),
+                                label: const Text('Add Guardian'),
+                              ),
+                          ],
+                        ),
+                        ...guardians.map((g) => ListTile(
+                              title: Text('${g['full_name']} (${g['relation']})'),
+                              subtitle: Text('${g['phone']} • ${g['email'] ?? ''} ${g['occupation'] != null ? '• ${g['occupation']}' : ''}'),
+                            )),
+                      ],
+                    ),
+                    SingleChildScrollView(
+                      padding: const EdgeInsets.all(16),
+                      child: DocumentManagerWidget(
+                        entityType: 'student',
+                        entityId: studentId,
+                        canUpload: auth.user?.canManageStudentDocs == true,
+                        canVerify: auth.user?.canVerifyStudentDocs == true,
+                      ),
+                    ),
+                    ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: invoices.isEmpty
+                          ? [const EmptyState(icon: Icons.receipt_long, message: 'No fee invoices assigned.')]
+                          : invoices
+                              .map((inv) => ResponsiveEntityCard(
+                                    margin: const EdgeInsets.only(bottom: 8),
+                                    title: Text('${inv['invoice_no']} — ${inv['title']}'),
+                                    subtitle: Text('Total: ${formatCurrency(inv['total_amount'] as num?)} • Paid: ${formatCurrency(inv['paid_amount'] as num?)} • Due: ${inv['due_date']}'),
+                                    trailingWidgets: [StatusBadge('${inv['status']}')],
+                                  ))
+                              .toList(),
+                    ),
+                    ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        Card(
+                          child: ListTile(
+                            leading: const Icon(Icons.fact_check_outlined),
+                            title: const Text('Attendance Summary'),
+                            subtitle: Text('Attended ${att['attended_days'] ?? 0} of ${att['total_days'] ?? 0} recorded sessions (Absent: ${att['absent_days'] ?? 0})'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
       ),

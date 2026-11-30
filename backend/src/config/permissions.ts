@@ -19,7 +19,6 @@ export const EDU_MODULES: ModuleDefinition[] = [
   { id: 'students', title: 'Students & Docs', description: 'Student profiles, guardians & document verification' },
   { id: 'fees', title: 'Fees & Receipts', description: 'Fee structures, invoices, payments & defaulters' },
   { id: 'hr', title: 'HR, Employees & Payroll', description: 'Employees, employee docs, attendance, leaves & payroll' },
-  { id: 'exams', title: 'Exams & Certificates', description: 'Exam schedules, marks entry, report cards & TC/Bonafide' },
   { id: 'org_settings', title: 'Users & Access', description: 'Manage staff accounts & module permissions' },
 ];
 
@@ -64,11 +63,6 @@ export const EDU_PERMISSIONS: PermissionDefinition[] = [
   { id: 'payroll.view', module: 'hr', label: 'View Payroll & Payslips' },
   { id: 'payroll.salary.manage', module: 'hr', label: 'Configure Salary Structures' },
   { id: 'payroll.run', module: 'hr', label: 'Run Monthly Payroll & Mark Paid' },
-  // Exams & Certificates
-  { id: 'exams.view', module: 'exams', label: 'View Exams & Report Cards' },
-  { id: 'exams.manage', module: 'exams', label: 'Create Exams & Schedules' },
-  { id: 'exams.marks.enter', module: 'exams', label: 'Enter Exam Marks' },
-  { id: 'certificates.issue', module: 'exams', label: 'Issue TC / Bonafide Certificates' },
   // User Access
   { id: 'users.manage', module: 'org_settings', label: 'Manage Users & Module Permissions' },
 ];
@@ -126,7 +120,7 @@ export const ROLE_PRESETS: Record<string, { label: string; modules: string[]; pe
   },
   teacher: {
     label: 'Teacher / Faculty',
-    modules: ['academics', 'students', 'hr', 'exams'],
+    modules: ['academics', 'students', 'hr'],
     permissions: [
       'academics.view',
       'students.view',
@@ -135,8 +129,6 @@ export const ROLE_PRESETS: Record<string, { label: string; modules: string[]; pe
       'attendance.employees.view',
       'leaves.view',
       'leaves.apply',
-      'exams.view',
-      'exams.marks.enter',
     ],
   },
   admissions_counselor: {
@@ -162,6 +154,10 @@ export const ROLE_PRESETS: Record<string, { label: string; modules: string[]; pe
     permissions: [],
   },
 };
+
+export const ASSIGNABLE_ROLE_PRESETS = Object.fromEntries(
+  Object.entries(ROLE_PRESETS).filter(([roleId]) => roleId !== 'teacher'),
+);
 
 export function isAdminRole(role: UserRole): boolean {
   return role === 'super_admin' || role === 'org_admin';
@@ -204,7 +200,7 @@ export function resolveEffectiveAccess(
     parsedPerms = [];
   }
 
-  if (parsedModules.length === 0 && parsedPerms.length === 0) {
+  if (storedModulesJson == null && storedPermissionsJson == null) {
     const preset = ROLE_PRESETS[role] || ROLE_PRESETS.staff;
     return { modules: [...preset.modules], permissions: [...preset.permissions] };
   }

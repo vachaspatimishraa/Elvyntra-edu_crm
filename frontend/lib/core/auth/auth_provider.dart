@@ -12,8 +12,19 @@ final apiClientProvider = Provider<ApiClient>((ref) => ApiClient());
 final authProvider = NotifierProvider<AuthNotifier, AuthState>(AuthNotifier.new);
 
 class AuthNotifier extends Notifier<AuthState> {
+  bool _handlingUnauthorized = false;
+
   @override
   AuthState build() {
+    _api.onUnauthorized = () {
+      if (!_handlingUnauthorized && state.token != null) {
+        _handlingUnauthorized = true;
+        Future.microtask(() async {
+          await logout();
+          _handlingUnauthorized = false;
+        });
+      }
+    };
     Future.microtask(bootstrap);
     return AuthState(vendor: VendorBranding.defaults());
   }
@@ -32,13 +43,31 @@ class AuthNotifier extends Notifier<AuthState> {
       try {
         await refreshSession();
         return;
-      } catch (_) {
-        await prefs.remove(_kTokenKey);
-        _api.setAuth(token: null, organizationId: null);
+      } catch (e) {
+        final status = e is ApiException ? e.statusCode : null;
+        if (status == 401 || status == 403) {
+          await prefs.remove(_kTokenKey);
+          await prefs.remove(_kOrgIdKey);
+          _api.setAuth(token: null, organizationId: null);
+        } else {
+          // Preserve cached session token across transient network/server errors.
+          state = state.copyWith(
+            initialized: true,
+            loading: false,
+            error: e.toString(),
+            hasCachedSession: true,
+          );
+          return;
+        }
       }
     }
 
-    state = state.copyWith(initialized: true, loading: false);
+    state = state.copyWith(initialized: true, loading: false, hasCachedSession: false);
+  }
+
+  Future<void> retrySavedSession() async {
+    state = state.copyWith(loading: true, error: null);
+    await bootstrap();
   }
 
   Future<void> fetchPreLoginBranding({String? orgCode}) async {
@@ -84,6 +113,18 @@ class AuthNotifier extends Notifier<AuthState> {
   Future<void> refreshSession() async {
     final res = await _api.get('/auth/me');
     _applyContextResponse(res, token: _api.token);
+  }
+
+  Future<void> applyTokenUpdate(String? newToken) async {
+    if (newToken == null || newToken.isEmpty) return;
+    _api.setAuth(token: newToken, organizationId: state.activeOrg?.id);
+    state = state.copyWith(token: newToken);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kTokenKey, newToken);
+    } catch (_) {
+      // Ignore storage failures in ephemeral tests.
+    }
   }
 
   Future<void> switchOrganization(String orgId) async {

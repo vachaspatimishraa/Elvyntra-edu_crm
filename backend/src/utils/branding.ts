@@ -52,6 +52,7 @@ export function formatDualBranding(org?: OrganizationRow | null) {
           phone: org.phone,
           address: org.address,
           website: org.website,
+          status: org.status || 'active',
         }
       : null,
   };

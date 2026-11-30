@@ -7,7 +7,6 @@ enum EduModule {
   students('students', 'Students & Docs', 'Student directory, guardians & document verification'),
   fees('fees', 'Fees & Receipts', 'Fee structures, invoices, payments & defaulters'),
   hr('hr', 'HR, Employees, Attendance & Payroll', 'Employees, employee docs, attendance, leaves & payroll'),
-  exams('exams', 'Exams & Certificates', 'Exam schedules, marks entry, report cards & certificates'),
   orgSettings('org_settings', 'Users & Access', 'Manage staff accounts & module permissions');
 
   final String id;
@@ -77,12 +76,6 @@ abstract final class EduPermissions {
   static const String payrollSalaryManage = 'payroll.salary.manage';
   static const String payrollRun = 'payroll.run';
 
-  // Exams & Certificates
-  static const String examsView = 'exams.view';
-  static const String examsManage = 'exams.manage';
-  static const String examsMarksEnter = 'exams.marks.enter';
-  static const String certificatesIssue = 'certificates.issue';
-
   // Org Settings & Users
   static const String orgBrandingManage = 'org.branding.manage';
   static const String usersManage = 'users.manage';
@@ -128,11 +121,6 @@ abstract final class EduPermissions {
     EduPermissionDef(payrollSalaryManage, EduModule.hr, 'Manage Salary Structures'),
     EduPermissionDef(payrollRun, EduModule.hr, 'Run Monthly Payroll & Pay'),
 
-    EduPermissionDef(examsView, EduModule.exams, 'View Exams & Report Cards'),
-    EduPermissionDef(examsManage, EduModule.exams, 'Create Exams & Schedules'),
-    EduPermissionDef(examsMarksEnter, EduModule.exams, 'Enter Exam Marks'),
-    EduPermissionDef(certificatesIssue, EduModule.exams, 'Issue TC / Bonafide Certificates'),
-
     EduPermissionDef(usersManage, EduModule.orgSettings, 'Manage Users & Module Access'),
   ];
 
@@ -145,6 +133,50 @@ abstract final class EduPermissions {
 
   static List<EduPermissionDef> permissionsFor(EduModule module) =>
       catalog.where((p) => p.module == module).toList();
+
+  static const Map<String, List<String>> _dependencies = {
+    leadsManage: [leadsView],
+    leadsPromote: [leadsView],
+    admissionsManage: [admissionsView],
+    admissionsConvert: [admissionsView],
+    academicsManage: [academicsView],
+    timetableManage: [academicsView],
+    studentsManage: [studentsView],
+    studentsDocsView: [studentsView],
+    studentsDocsManage: [studentsDocsView, studentsView],
+    studentsDocsVerify: [studentsDocsView, studentsView],
+    feesStructuresManage: [feesView],
+    feesInvoicesManage: [feesView],
+    feesPaymentsCollect: [feesView],
+    feesRemindersSend: [feesView],
+    employeesManage: [employeesView],
+    employeesDocsView: [employeesView],
+    employeesDocsManage: [employeesDocsView, employeesView],
+    employeesDocsVerify: [employeesDocsView, employeesView],
+    attendanceStudentsMark: [attendanceStudentsView],
+    attendanceEmployeesManage: [attendanceEmployeesView],
+    leavesApply: [leavesView],
+    leavesApprove: [leavesView],
+    payrollSalaryManage: [payrollView],
+    payrollRun: [payrollView],
+  };
+
+  /// Prerequisite permissions automatically enabled when granting [permission].
+  static List<String> impliedRequirements(String permission) => _dependencies[permission] ?? const [];
+
+  /// Write/manage permissions that depend on [permission] inside the UI matrix.
+  static List<String> dependentsOf(String permission) => _dependencies.entries
+      .where((e) => e.value.contains(permission))
+      .map((e) => e.key)
+      .toList();
+
+  static bool isViewPermission(String permission) => permission.endsWith('.view');
+
+  static List<EduPermissionDef> readOnlyFor(EduModule module) {
+    final modPerms = permissionsFor(module);
+    final views = modPerms.where((p) => isViewPermission(p.id)).toList();
+    return views.isNotEmpty ? views : modPerms;
+  }
 }
 
 /// Centralized frontend authorization policy modeled on enterprise_crm's AccessPolicy.
@@ -224,22 +256,6 @@ final List<RolePresetDef> kRolePresets = [
       EduPermissions.employeesView,
       EduPermissions.payrollView,
       EduPermissions.leavesApply,
-    },
-  ),
-  const RolePresetDef(
-    roleId: 'teacher',
-    label: 'Teacher / Faculty',
-    modules: {'academics', 'students', 'hr', 'exams'},
-    permissions: {
-      EduPermissions.academicsView,
-      EduPermissions.studentsView,
-      EduPermissions.attendanceStudentsView,
-      EduPermissions.attendanceStudentsMark,
-      EduPermissions.attendanceEmployeesView,
-      EduPermissions.leavesView,
-      EduPermissions.leavesApply,
-      EduPermissions.examsView,
-      EduPermissions.examsMarksEnter,
     },
   ),
   const RolePresetDef(

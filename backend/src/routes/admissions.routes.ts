@@ -7,7 +7,8 @@ import { requirePermission } from '../middleware/rbac.js';
 import { requireTenant } from '../middleware/tenant.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { AppError, NotFoundError } from '../utils/errors.js';
-import { nextSequenceNo } from '../utils/validation.js';
+import { buildPaginatedResponse, parsePagination } from '../utils/pagination.js';
+import { assertOrgScoped, nextSequenceNo } from '../utils/validation.js';
 
 export const admissionsRouter = Router();
 admissionsRouter.use(requireAuth, requireTenant);
@@ -102,57 +103,70 @@ admissionsRouter.get(
     const counselorId = typeof req.query.counselorId === 'string' ? req.query.counselorId : null;
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : null;
     const dueOnly = req.query.dueOnly === 'true';
+    const paging = parsePagination(req.query as Record<string, unknown>, 100, 500);
 
     const params: unknown[] = [req.tenantId];
-    let sql = `
-      SELECT i.*, p.name AS target_program_name, c.name AS target_cohort_name, s.name AS target_session_name,
-             u.full_name AS counselor_name,
-             (SELECT COUNT(*) FROM inquiry_followups f WHERE f.inquiry_id = i.id) AS followup_count,
-             (SELECT f.next_followup_at FROM inquiry_followups f
-              WHERE f.inquiry_id = i.id AND f.next_followup_at IS NOT NULL
-              ORDER BY f.created_at DESC LIMIT 1) AS next_followup_at,
-             (SELECT f.summary FROM inquiry_followups f
-              WHERE f.inquiry_id = i.id
-              ORDER BY f.created_at DESC LIMIT 1) AS last_followup_summary
-      FROM admission_inquiries i
-      LEFT JOIN academic_programs p ON p.id = i.target_program_id
-      LEFT JOIN academic_cohorts c ON c.id = i.target_cohort_id
-      LEFT JOIN academic_sessions s ON s.id = i.target_session_id
-      LEFT JOIN users u ON u.id = i.assigned_counselor_id
-      WHERE i.organization_id = ?
-    `;
+    let whereSql = 'WHERE i.organization_id = ?';
     if (scope === 'leads') {
-      sql += " AND i.stage IN ('new', 'contacted', 'counseling_scheduled', 'lost')";
+      whereSql += " AND i.stage IN ('new', 'contacted', 'counseling_scheduled', 'lost')";
     } else if (scope === 'admissions') {
-      sql += " AND i.stage IN ('applied', 'approved', 'enrolled')";
+      whereSql += " AND i.stage IN ('applied', 'approved', 'enrolled')";
     }
     if (stage) {
-      sql += ' AND i.stage = ?';
+      whereSql += ' AND i.stage = ?';
       params.push(stage);
     }
     if (source) {
-      sql += ' AND i.source = ?';
+      whereSql += ' AND i.source = ?';
       params.push(source);
     }
     if (counselorId) {
-      sql += ' AND i.assigned_counselor_id = ?';
+      whereSql += ' AND i.assigned_counselor_id = ?';
       params.push(counselorId);
     }
     if (search) {
-      sql += ' AND (i.applicant_name LIKE ? OR i.guardian_name LIKE ? OR i.phone LIKE ? OR i.inquiry_no LIKE ?)';
+      whereSql += ' AND (i.applicant_name LIKE ? OR i.guardian_name LIKE ? OR i.phone LIKE ? OR i.inquiry_no LIKE ?)';
       const like = `%${search}%`;
       params.push(like, like, like, like);
     }
     if (dueOnly) {
       const today = new Date().toISOString().slice(0, 10);
-      sql += ` AND i.stage NOT IN ('enrolled', 'lost') AND EXISTS (
+      whereSql += ` AND i.stage NOT IN ('enrolled', 'lost') AND EXISTS (
         SELECT 1 FROM inquiry_followups f
-        WHERE f.inquiry_id = i.id AND f.next_followup_at IS NOT NULL AND substr(f.next_followup_at, 1, 10) <= ?
+        WHERE f.organization_id = i.organization_id AND f.inquiry_id = i.id AND f.next_followup_at IS NOT NULL AND substr(f.next_followup_at, 1, 10) <= ?
       )`;
       params.push(today);
     }
-    sql += ' ORDER BY i.updated_at DESC, i.created_at DESC';
-    res.json({ items: getDb().prepare(sql).all(...params) });
+
+    const db = getDb();
+    const total = (db.prepare(`SELECT COUNT(*) AS cnt FROM admission_inquiries i ${whereSql}`).get(...params) as { cnt: number }).cnt;
+
+    const sql = `
+      WITH paged AS (
+        SELECT i.*
+        FROM admission_inquiries i
+        ${whereSql}
+        ORDER BY i.updated_at DESC, i.created_at DESC
+        LIMIT ? OFFSET ?
+      )
+      SELECT p0.*, p.name AS target_program_name, c.name AS target_cohort_name, s.name AS target_session_name,
+             u.full_name AS counselor_name,
+             (SELECT COUNT(*) FROM inquiry_followups f WHERE f.organization_id = p0.organization_id AND f.inquiry_id = p0.id) AS followup_count,
+             (SELECT f.next_followup_at FROM inquiry_followups f
+              WHERE f.organization_id = p0.organization_id AND f.inquiry_id = p0.id AND f.next_followup_at IS NOT NULL
+              ORDER BY f.created_at DESC LIMIT 1) AS next_followup_at,
+             (SELECT f.summary FROM inquiry_followups f
+              WHERE f.organization_id = p0.organization_id AND f.inquiry_id = p0.id
+              ORDER BY f.created_at DESC LIMIT 1) AS last_followup_summary
+      FROM paged p0
+      LEFT JOIN academic_programs p ON p.id = p0.target_program_id AND p.organization_id = p0.organization_id
+      LEFT JOIN academic_cohorts c ON c.id = p0.target_cohort_id AND c.organization_id = p0.organization_id
+      LEFT JOIN academic_sessions s ON s.id = p0.target_session_id AND s.organization_id = p0.organization_id
+      LEFT JOIN users u ON u.id = p0.assigned_counselor_id AND u.organization_id = p0.organization_id
+      ORDER BY p0.updated_at DESC, p0.created_at DESC
+    `;
+    const items = db.prepare(sql).all(...params, paging.limit, paging.offset);
+    res.json(buildPaginatedResponse(items, total, paging));
   }),
 );
 
@@ -195,6 +209,11 @@ admissionsRouter.post(
     const id = uuidv4();
 
     withTransaction((db) => {
+      assertOrgScoped(db, 'branches', data.branchId, req.tenantId!, 'Branch');
+      assertOrgScoped(db, 'academic_sessions', data.targetSessionId, req.tenantId!, 'Academic session');
+      assertOrgScoped(db, 'academic_programs', data.targetProgramId, req.tenantId!, 'Program');
+      assertOrgScoped(db, 'academic_cohorts', data.targetCohortId, req.tenantId!, 'Cohort');
+      assertOrgScoped(db, 'users', data.assignedCounselorId, req.tenantId!, 'Assigned counselor');
       const inquiryNo = nextSequenceNo(db, 'admission_inquiries', 'inquiry_no', req.tenantId!, 'INQ');
       db.prepare(`
         INSERT INTO admission_inquiries (
@@ -287,71 +306,78 @@ admissionsRouter.patch(
     const db = getDb();
     const existing = db
       .prepare('SELECT * FROM admission_inquiries WHERE id = ? AND organization_id = ?')
-      .get(req.params.id, req.tenantId) as { stage: string } | undefined;
+      .get(req.params.id, req.tenantId) as Record<string, unknown> & { stage: string } | undefined;
     if (!existing) throw new NotFoundError('Inquiry not found');
     if (existing.stage === 'enrolled' && data.stage && data.stage !== 'enrolled' as string) {
       throw new AppError('Enrolled inquiry cannot be moved back', 400, 'ALREADY_ENROLLED');
     }
+    assertOrgScoped(db, 'academic_programs', data.targetProgramId, req.tenantId!, 'Program');
+    assertOrgScoped(db, 'academic_cohorts', data.targetCohortId, req.tenantId!, 'Cohort');
+    assertOrgScoped(db, 'academic_sessions', data.targetSessionId, req.tenantId!, 'Academic session');
+    assertOrgScoped(db, 'users', data.assignedCounselorId, req.tenantId!, 'Assigned counselor');
+
+    const nextNullable = (val: string | undefined, col: string) =>
+      val === undefined ? ((existing[col] as string | null) ?? null) : val.trim() || null;
 
     db.prepare(`
       UPDATE admission_inquiries SET
         applicant_name = COALESCE(?, applicant_name),
-        guardian_name = COALESCE(?, guardian_name),
-        guardian_relation = COALESCE(?, guardian_relation),
-        guardian_phone = COALESCE(?, guardian_phone),
-        guardian_email = COALESCE(?, guardian_email),
+        guardian_name = ?,
+        guardian_relation = ?,
+        guardian_phone = ?,
+        guardian_email = ?,
         phone = COALESCE(?, phone),
-        email = COALESCE(?, email),
+        email = ?,
         source = COALESCE(?, source),
         stage = COALESCE(?, stage),
-        notes = COALESCE(?, notes),
+        notes = ?,
         target_program_id = COALESCE(?, target_program_id),
         target_cohort_id = COALESCE(?, target_cohort_id),
         target_session_id = COALESCE(?, target_session_id),
-        academic_year = COALESCE(?, academic_year),
-        semester = COALESCE(?, semester),
-        dob = COALESCE(?, dob),
-        gender = COALESCE(?, gender),
-        blood_group = COALESCE(?, blood_group),
-        gov_id_number = COALESCE(?, gov_id_number),
-        address = COALESCE(?, address),
-        city = COALESCE(?, city),
-        state = COALESCE(?, state),
-        postal_code = COALESCE(?, postal_code),
-        previous_institution = COALESCE(?, previous_institution),
-        previous_score = COALESCE(?, previous_score),
+        academic_year = ?,
+        semester = ?,
+        dob = ?,
+        gender = ?,
+        blood_group = ?,
+        gov_id_number = ?,
+        address = ?,
+        city = ?,
+        state = ?,
+        postal_code = ?,
+        previous_institution = ?,
+        previous_score = ?,
         assigned_counselor_id = COALESCE(?, assigned_counselor_id),
-        expected_joining_date = COALESCE(?, expected_joining_date),
+        expected_joining_date = ?,
         updated_at = datetime('now')
       WHERE id = ? AND organization_id = ?
     `).run(
-      data.applicantName ?? null,
-      data.guardianName ?? null,
-      data.guardianRelation ?? null,
-      data.guardianPhone ?? null,
-      data.guardianEmail === '' ? null : (data.guardianEmail ?? null),
-      data.phone ?? null,
-      data.email === '' ? null : (data.email ?? null),
+      data.applicantName?.trim() || null,
+      nextNullable(data.guardianName, 'guardian_name'),
+      nextNullable(data.guardianRelation, 'guardian_relation'),
+      nextNullable(data.guardianPhone, 'guardian_phone'),
+      nextNullable(data.guardianEmail, 'guardian_email'),
+      data.phone?.trim() || null,
+      nextNullable(data.email, 'email'),
       data.source ?? null,
       data.stage ?? null,
-      data.notes ?? null,
+      nextNullable(data.notes, 'notes'),
       data.targetProgramId ?? null,
       data.targetCohortId ?? null,
       data.targetSessionId ?? null,
-      data.academicYear ?? null,
-      data.semester ?? null,
-      data.dob ?? null,
-      data.gender ?? null,
-      data.bloodGroup ?? null,
-      data.govIdNumber ?? null,
-      data.address ?? null,
-      data.city ?? null,
-      data.state ?? null,
-      data.postalCode ?? null,
-      data.previousInstitution ?? null,
-      data.previousScore ?? null,
+      nextNullable(data.academicYear, 'academic_year'),
+      nextNullable(data.semester, 'semester'),
+      nextNullable(data.dob, 'dob'),
+      nextNullable(data.gender, 'gender'),
+      nextNullable(data.bloodGroup, 'blood_group'),
+      nextNullable(data.govIdNumber, 'gov_id_number'),
+      nextNullable(data.address, 'address'),
+      nextNullable(data.city, 'city'),
+      nextNullable(data.state, 'state'),
+      nextNullable(data.postalCode, 'postal_code'),
+      nextNullable(data.previousInstitution, 'previous_institution'),
+      nextNullable(data.previousScore, 'previous_score'),
       data.assignedCounselorId ?? null,
-      data.expectedJoiningDate ?? null,
+      nextNullable(data.expectedJoiningDate, 'expected_joining_date'),
       req.params.id,
       req.tenantId,
     );
@@ -454,7 +480,7 @@ admissionsRouter.post(
 
 admissionsRouter.post(
   '/inquiries/:id/convert',
-  requirePermission('admissions.manage'),
+  requirePermission('admissions.convert', 'admissions.manage'),
   asyncHandler((req, res) => {
     const schema = z.object({
       cohortId: z.string().min(1),
@@ -513,6 +539,9 @@ admissionsRouter.post(
         .prepare('SELECT id, program_id, session_id FROM academic_cohorts WHERE id = ? AND organization_id = ?')
         .get(data.cohortId, req.tenantId) as { id: string; program_id: string; session_id: string } | undefined;
       if (!cohort) throw new NotFoundError('Target section/semester not found');
+      assertOrgScoped(db, 'branches', data.branchId, req.tenantId!, 'Branch');
+      assertOrgScoped(db, 'academic_sessions', data.sessionId, req.tenantId!, 'Academic session');
+      assertOrgScoped(db, 'fee_structures', data.feeStructureId, req.tenantId!, 'Fee structure');
 
       const nameParts = inquiry.applicant_name.trim().split(/\s+/);
       const firstName = nameParts[0];

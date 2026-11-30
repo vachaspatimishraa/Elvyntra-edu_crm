@@ -60,16 +60,22 @@ class _OrganizationsScreenState extends ConsumerState<OrganizationsScreen> with 
     }
 
     try {
-      final res = await Future.wait([
-        api.get('/organizations'),
-        api.get('/organizations/branches'),
-        api.get('/organizations/sessions'),
-      ]);
+      final orgsRes = await api.get('/organizations');
+      Map<String, dynamic> branchesRes = const {'items': []};
+      Map<String, dynamic> sessionsRes = const {'items': []};
+      if (active != null) {
+        final tenantRes = await Future.wait([
+          api.get('/organizations/branches'),
+          api.get('/organizations/sessions'),
+        ]);
+        branchesRes = tenantRes[0];
+        sessionsRes = tenantRes[1];
+      }
       if (mounted) {
         setState(() {
-          _orgs = ((res[0]['items'] as List?) ?? []).cast<Map<String, dynamic>>();
-          _branches = ((res[1]['items'] as List?) ?? []).cast<Map<String, dynamic>>();
-          _sessions = ((res[2]['items'] as List?) ?? []).cast<Map<String, dynamic>>();
+          _orgs = ((orgsRes['items'] as List?) ?? []).cast<Map<String, dynamic>>();
+          _branches = ((branchesRes['items'] as List?) ?? []).cast<Map<String, dynamic>>();
+          _sessions = ((sessionsRes['items'] as List?) ?? []).cast<Map<String, dynamic>>();
           _loading = false;
         });
       }
@@ -108,6 +114,11 @@ class _OrganizationsScreenState extends ConsumerState<OrganizationsScreen> with 
       allowedExtensions: ['png', 'jpg', 'jpeg', 'webp'],
     );
     if (f == null) return;
+    final fileLen = await f.length();
+    if (fileLen != null && fileLen > 5 * 1024 * 1024) {
+      if (mounted) showAppSnack(context, 'Logo file exceeds 5 MB limit', isError: true);
+      return;
+    }
     try {
       final bytes = await f.readAsBytes();
       await ref.read(apiClientProvider).uploadMultipart(
@@ -136,35 +147,36 @@ class _OrganizationsScreenState extends ConsumerState<OrganizationsScreen> with 
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setS) => AlertDialog(
+          insetPadding: AppResponsive.dialogInsetPadding(ctx),
           title: const Text('Create School / College Organization'),
-          content: SizedBox(
-            width: 440,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextField(controller: name, decoration: const InputDecoration(labelText: 'Official Institution Name')),
-                  const SizedBox(height: 10),
-                  TextField(controller: code, decoration: const InputDecoration(labelText: 'Short Code (e.g., UCER)')),
-                  const SizedBox(height: 10),
-                  TextField(controller: crmTitle, decoration: const InputDecoration(labelText: 'White-Label CRM Title (e.g., UCER CRM)')),
-                  const SizedBox(height: 10),
-                  DropdownButtonFormField<String>(
-                    initialValue: type,
-                    decoration: const InputDecoration(labelText: 'Institution Type'),
-                    items: const [
-                      DropdownMenuItem(value: 'school', child: Text('School (Classes & Sections)')),
-                      DropdownMenuItem(value: 'college', child: Text('College (Courses & Semesters)')),
-                      DropdownMenuItem(value: 'both', child: Text('Combined School & College')),
-                    ],
-                    onChanged: (v) => setS(() => type = v ?? type),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(controller: adminEmail, decoration: const InputDecoration(labelText: 'Org Admin Email (optional)')),
-                  const SizedBox(height: 10),
-                  TextField(controller: adminPass, decoration: const InputDecoration(labelText: 'Initial Admin Password')),
-                ],
-              ),
+          content: AppResponsive.alertContent(
+            ctx,
+            maxWidth: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(controller: name, decoration: const InputDecoration(labelText: 'Official Institution Name')),
+                const SizedBox(height: 10),
+                TextField(controller: code, decoration: const InputDecoration(labelText: 'Short Code (e.g., UCER)')),
+                const SizedBox(height: 10),
+                TextField(controller: crmTitle, decoration: const InputDecoration(labelText: 'White-Label CRM Title (e.g., UCER CRM)')),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  initialValue: type,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Institution Type'),
+                  items: const [
+                    DropdownMenuItem(value: 'school', child: Text('School (Classes & Sections)')),
+                    DropdownMenuItem(value: 'college', child: Text('College (Courses & Semesters)')),
+                    DropdownMenuItem(value: 'both', child: Text('Combined School & College')),
+                  ],
+                  onChanged: (v) => setS(() => type = v ?? type),
+                ),
+                const SizedBox(height: 10),
+                TextField(controller: adminEmail, decoration: const InputDecoration(labelText: 'Org Admin Email (optional)')),
+                const SizedBox(height: 10),
+                TextField(controller: adminPass, decoration: const InputDecoration(labelText: 'Initial Admin Password')),
+              ],
             ),
           ),
           actions: [
@@ -194,155 +206,504 @@ class _OrganizationsScreenState extends ConsumerState<OrganizationsScreen> with 
         ),
       ),
     );
+    name.dispose();
+    code.dispose();
+    crmTitle.dispose();
+    adminEmail.dispose();
+    adminPass.dispose();
+  }
+
+  Future<void> _addBranchDialog() async {
+    final nameCtrl = TextEditingController();
+    final codeCtrl = TextEditingController();
+    final phoneCtrl = TextEditingController();
+    final emailCtrl = TextEditingController();
+    final addrCtrl = TextEditingController();
+    bool isMain = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          insetPadding: AppResponsive.dialogInsetPadding(ctx),
+          title: const Text('Add Campus / Branch'),
+          content: AppResponsive.alertContent(
+            ctx,
+            maxWidth: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'Branch Name *')),
+                const SizedBox(height: 10),
+                TextField(controller: codeCtrl, decoration: const InputDecoration(labelText: 'Branch Code * (e.g., MAIN-2)')),
+                const SizedBox(height: 10),
+                TextField(controller: phoneCtrl, decoration: const InputDecoration(labelText: 'Phone (optional)')),
+                const SizedBox(height: 10),
+                TextField(controller: emailCtrl, decoration: const InputDecoration(labelText: 'Email (optional)')),
+                const SizedBox(height: 10),
+                TextField(controller: addrCtrl, decoration: const InputDecoration(labelText: 'Address (optional)')),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Set as Main Campus'),
+                  value: isMain,
+                  onChanged: (v) => setS(() => isMain = v ?? false),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            FilledButton(
+              onPressed: () async {
+                try {
+                  await ref.read(apiClientProvider).post('/organizations/branches', data: {
+                    'name': nameCtrl.text.trim(),
+                    'code': codeCtrl.text.trim(),
+                    'isMain': isMain,
+                    if (phoneCtrl.text.trim().isNotEmpty) 'phone': phoneCtrl.text.trim(),
+                    if (emailCtrl.text.trim().isNotEmpty) 'email': emailCtrl.text.trim(),
+                    if (addrCtrl.text.trim().isNotEmpty) 'address': addrCtrl.text.trim(),
+                  });
+                  await ref.read(authProvider.notifier).refreshSession();
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  await _load();
+                  if (mounted) showAppSnack(context, 'Branch added');
+                } catch (e) {
+                  if (mounted) showAppSnack(context, e.toString(), isError: true);
+                }
+              },
+              child: const Text('Save Branch'),
+            ),
+          ],
+        ),
+      ),
+    );
+    nameCtrl.dispose();
+    codeCtrl.dispose();
+    phoneCtrl.dispose();
+    emailCtrl.dispose();
+    addrCtrl.dispose();
+  }
+
+  Future<void> _addSessionDialog() async {
+    final yr = DateTime.now().year;
+    final nameCtrl = TextEditingController(text: '$yr-${yr + 1}');
+    final startCtrl = TextEditingController(text: '$yr-04-01');
+    final endCtrl = TextEditingController(text: '${yr + 1}-03-31');
+    bool isActive = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          insetPadding: AppResponsive.dialogInsetPadding(ctx),
+          title: const Text('Add Academic Session'),
+          content: AppResponsive.alertContent(
+            ctx,
+            maxWidth: 400,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'Session Name * (e.g., 2026-2027)')),
+                const SizedBox(height: 10),
+                TextField(controller: startCtrl, decoration: const InputDecoration(labelText: 'Start Date (YYYY-MM-DD) *')),
+                const SizedBox(height: 10),
+                TextField(controller: endCtrl, decoration: const InputDecoration(labelText: 'End Date (YYYY-MM-DD) *')),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Set as Active Session'),
+                  value: isActive,
+                  onChanged: (v) => setS(() => isActive = v ?? false),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            FilledButton(
+              onPressed: () async {
+                try {
+                  await ref.read(apiClientProvider).post('/organizations/sessions', data: {
+                    'name': nameCtrl.text.trim(),
+                    'startDate': startCtrl.text.trim(),
+                    'endDate': endCtrl.text.trim(),
+                    'isActive': isActive,
+                  });
+                  await ref.read(authProvider.notifier).refreshSession();
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  await _load();
+                  if (mounted) showAppSnack(context, 'Academic session created');
+                } catch (e) {
+                  if (mounted) showAppSnack(context, e.toString(), isError: true);
+                }
+              },
+              child: const Text('Save Session'),
+            ),
+          ],
+        ),
+      ),
+    );
+    nameCtrl.dispose();
+    startCtrl.dispose();
+    endCtrl.dispose();
+  }
+
+  Future<void> _activateSession(Map<String, dynamic> session) async {
+    try {
+      await ref.read(apiClientProvider).patch('/organizations/sessions/${session['id']}/activate');
+      await ref.read(authProvider.notifier).refreshSession();
+      await _load();
+      if (mounted) showAppSnack(context, '${session['name']} is now active');
+    } catch (e) {
+      if (mounted) showAppSnack(context, e.toString(), isError: true);
+    }
+  }
+
+  Future<void> _toggleOrgStatus(Map<String, dynamic> org) async {
+    final currentStatus = org['status']?.toString() ?? 'active';
+    final nextStatus = currentStatus == 'active' ? 'suspended' : 'active';
+    try {
+      await ref.read(apiClientProvider).patch('/organizations/${org['id']}', data: {
+        'status': nextStatus,
+      });
+      await ref.read(authProvider.notifier).refreshSession();
+      await _load();
+      if (mounted) {
+        showAppSnack(
+          context,
+          nextStatus == 'suspended'
+              ? '${org['crmTitle']} suspended (staff logins blocked)'
+              : '${org['crmTitle']} reactivated',
+        );
+      }
+    } catch (e) {
+      if (mounted) showAppSnack(context, e.toString(), isError: true);
+    }
+  }
+
+  Future<void> _deleteOrgDialog(Map<String, dynamic> org) async {
+    final code = org['code']?.toString() ?? '';
+    final confirmCtrl = TextEditingController();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) {
+          final matches = confirmCtrl.text.trim().toUpperCase() == code.toUpperCase();
+          return AlertDialog(
+            insetPadding: AppResponsive.dialogInsetPadding(ctx),
+            title: Text('Delete Organization — $code?'),
+            content: AppResponsive.alertContent(
+              ctx,
+              maxWidth: 440,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'This will permanently delete "${org['name']}" ($code) along with ALL its staff logins, '
+                    'students, guardians, uploaded documents, fee invoices, receipts, attendance, and payroll history.',
+                    style: const TextStyle(color: Color(0xFFB91C1C), fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 10),
+                  const Text('Tip: If you only want to stop customer access while retaining records, use "Suspend" instead.'),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: confirmCtrl,
+                    onChanged: (_) => setS(() {}),
+                    decoration: InputDecoration(
+                      labelText: 'Type "$code" to confirm permanent deletion',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+              FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: const Color(0xFFB91C1C)),
+                onPressed: matches ? () => Navigator.pop(ctx, true) : null,
+                child: const Text('Delete Permanently'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    confirmCtrl.dispose();
+    if (confirmed != true || !mounted) return;
+
+    final deletedId = '${org['id']}';
+    final wasCurrent = deletedId == ref.read(authProvider).activeOrg?.id;
+    try {
+      await ref.read(apiClientProvider).delete('/organizations/$deletedId');
+      if (wasCurrent) {
+        final remaining = _orgs.where((o) => '${o['id']}' != deletedId).toList();
+        if (remaining.isNotEmpty) {
+          await ref.read(authProvider.notifier).switchOrganization('${remaining.first['id']}');
+        }
+      } else {
+        await ref.read(authProvider.notifier).refreshSession();
+      }
+      await _load();
+      if (mounted) showAppSnack(context, '${org['crmTitle']} permanently deleted');
+    } catch (e) {
+      if (mounted) showAppSnack(context, e.toString(), isError: true);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<String?>(authProvider.select((s) => s.activeOrg?.id), (prev, next) {
+      if (prev != next) _load();
+    });
     final user = ref.watch(authProvider).user;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SectionHeader(
-          title: 'Organizations & Branding',
-          subtitle: 'White-label institution identity, branches & academic sessions',
-          actions: [
-            if (user?.isSuperAdmin == true)
-              FilledButton.icon(
-                onPressed: _createOrgDialog,
-                icon: const Icon(Icons.add_business),
-                label: const Text('New School / College'),
+    return NestedScrollView(
+      headerSliverBuilder: (_, _) => [
+        SliverToBoxAdapter(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SectionHeader(
+                title: 'Organizations & Branding',
+                subtitle: 'White-label institution identity, branches & academic sessions',
+                actions: [
+                  if (user?.isSuperAdmin == true)
+                    FilledButton.icon(
+                      onPressed: _createOrgDialog,
+                      icon: const Icon(Icons.add_business),
+                      label: const Text('New School / College'),
+                    ),
+                ],
               ),
-          ],
+              const SizedBox(height: 12),
+              TabBar(
+                controller: _tabs,
+                isScrollable: true,
+                tabAlignment: TabAlignment.start,
+                tabs: const [
+                  Tab(text: 'Branding & Profile'),
+                  Tab(text: 'Organizations'),
+                  Tab(text: 'Branches & Sessions'),
+                ],
+              ),
+              const SizedBox(height: 14),
+            ],
+          ),
         ),
-        const SizedBox(height: 12),
-        TabBar(
-          controller: _tabs,
-          isScrollable: true,
-          tabs: const [
-            Tab(text: 'Branding & Profile'),
-            Tab(text: 'Organizations'),
-            Tab(text: 'Branches & Sessions'),
-          ],
-        ),
-        const SizedBox(height: 14),
-        Expanded(
-          child: _loading
-              ? const Center(child: CircularProgressIndicator())
-              : TabBarView(
-                  controller: _tabs,
-                  children: [
-                    SingleChildScrollView(
-                      child: Card(
-                        child: Padding(
-                          padding: const EdgeInsets.all(20),
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 620),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    BrandLogoAvatar(networkLogoUrl: ref.watch(authProvider).activeOrg?.logoUrl, size: 56),
-                                    const SizedBox(width: 14),
-                                    OutlinedButton.icon(
-                                      onPressed: _uploadLogo,
-                                      icon: const Icon(Icons.image_outlined),
-                                      label: const Text('Upload Custom Institution Logo'),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 16),
-                                TextField(controller: _orgNameCtrl, decoration: const InputDecoration(labelText: 'Official Institution Name')),
-                                const SizedBox(height: 12),
-                                TextField(controller: _crmTitleCtrl, decoration: const InputDecoration(labelText: 'White-Label CRM Display Name (e.g., UCER CRM)')),
-                                const SizedBox(height: 12),
-                                Row(
-                                  children: [
-                                    Expanded(child: TextField(controller: _shortNameCtrl, decoration: const InputDecoration(labelText: 'Short Name'))),
-                                    const SizedBox(width: 12),
-                                    Expanded(child: TextField(controller: _primaryHexCtrl, decoration: const InputDecoration(labelText: 'Primary Color (#RRGGBB)'))),
-                                  ],
-                                ),
-                                const SizedBox(height: 12),
-                                DropdownButtonFormField<String>(
-                                  initialValue: _instType,
-                                  decoration: const InputDecoration(labelText: 'Institution Mode'),
-                                  items: const [
-                                    DropdownMenuItem(value: 'school', child: Text('School (Classes & Sections)')),
-                                    DropdownMenuItem(value: 'college', child: Text('College (Courses & Semesters)')),
-                                    DropdownMenuItem(value: 'both', child: Text('School & College Combined')),
-                                  ],
-                                  onChanged: (v) => setState(() => _instType = v ?? _instType),
-                                ),
-                                const SizedBox(height: 12),
-                                TextField(controller: _footerCtrl, decoration: const InputDecoration(labelText: 'PDF Receipt / Certificate Footer')),
-                                const SizedBox(height: 8),
-                                SwitchListTile(
-                                  contentPadding: EdgeInsets.zero,
-                                  title: const Text('Display "Powered by Elvyntra" attribution'),
-                                  value: _showVendor,
-                                  onChanged: (v) => setState(() => _showVendor = v),
-                                ),
-                                const SizedBox(height: 12),
-                                FilledButton.icon(onPressed: _saveBranding, icon: const Icon(Icons.save), label: const Text('Save Branding & Settings')),
-                              ],
+      ],
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : TabBarView(
+              controller: _tabs,
+              children: [
+                if (ref.watch(authProvider).activeOrg == null)
+                  Center(
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const EmptyState(
+                              icon: Icons.business_outlined,
+                              message: 'No organization selected. Create your first school or college first.',
                             ),
+                            if (user?.isSuperAdmin == true) ...[
+                              const SizedBox(height: 8),
+                              FilledButton.icon(
+                                onPressed: _createOrgDialog,
+                                icon: const Icon(Icons.add_business),
+                                label: const Text('New School / College'),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  )
+                else
+                  SingleChildScrollView(
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(18),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 620),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Wrap(
+                                spacing: 14,
+                                runSpacing: 10,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  BrandLogoAvatar(networkLogoUrl: ref.watch(authProvider).activeOrg?.logoUrl, size: 56),
+                                  OutlinedButton.icon(
+                                    onPressed: _uploadLogo,
+                                    icon: const Icon(Icons.image_outlined),
+                                    label: const Text('Upload Custom Institution Logo'),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 16),
+                              TextField(controller: _orgNameCtrl, decoration: const InputDecoration(labelText: 'Official Institution Name')),
+                              const SizedBox(height: 12),
+                              TextField(controller: _crmTitleCtrl, decoration: const InputDecoration(labelText: 'White-Label CRM Display Name (e.g., UCER CRM)')),
+                              const SizedBox(height: 12),
+                              ResponsiveFormRow(
+                                minRowWidth: 360,
+                                children: [
+                                  TextField(controller: _shortNameCtrl, decoration: const InputDecoration(labelText: 'Short Name')),
+                                  TextField(controller: _primaryHexCtrl, decoration: const InputDecoration(labelText: 'Primary Color (#RRGGBB)')),
+                                ],
+                              ),
+                              const SizedBox(height: 12),
+                              DropdownButtonFormField<String>(
+                                initialValue: _instType,
+                                isExpanded: true,
+                                decoration: const InputDecoration(labelText: 'Institution Mode'),
+                                items: const [
+                                  DropdownMenuItem(value: 'school', child: Text('School (Classes & Sections)')),
+                                  DropdownMenuItem(value: 'college', child: Text('College (Courses & Semesters)')),
+                                  DropdownMenuItem(value: 'both', child: Text('School & College Combined')),
+                                ],
+                                onChanged: (v) => setState(() => _instType = v ?? _instType),
+                              ),
+                              const SizedBox(height: 12),
+                              TextField(controller: _footerCtrl, decoration: const InputDecoration(labelText: 'PDF Receipt / Payslip Footer')),
+                              const SizedBox(height: 8),
+                              SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text('Display "Powered by Elvyntra" attribution'),
+                                value: _showVendor,
+                                onChanged: (v) => setState(() => _showVendor = v),
+                              ),
+                              const SizedBox(height: 12),
+                              FilledButton.icon(onPressed: _saveBranding, icon: const Icon(Icons.save), label: const Text('Save Branding & Settings')),
+                            ],
                           ),
                         ),
                       ),
                     ),
-                    ListView.separated(
-                      itemCount: _orgs.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 8),
-                      itemBuilder: (_, i) {
-                        final o = _orgs[i];
-                        final isCurrent = o['id'] == ref.watch(authProvider).activeOrg?.id;
-                        return Card(
-                          child: ListTile(
-                            leading: BrandLogoAvatar(networkLogoUrl: o['logoUrl']?.toString()),
-                            title: Text('${o['crmTitle']} (${o['code']})'),
-                            subtitle: Text('${o['name']} • Mode: ${o['institutionType']}'),
-                            trailing: user?.isSuperAdmin == true
-                                ? (isCurrent
-                                    ? const StatusBadge('active')
-                                    : OutlinedButton(
-                                        onPressed: () => ref.read(authProvider.notifier).switchOrganization('${o['id']}'),
-                                        child: const Text('Switch'),
-                                      ))
-                                : const StatusBadge('active'),
-                          ),
-                        );
-                      },
+                  ),
+                if (_orgs.isEmpty)
+                  Center(
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const EmptyState(
+                              icon: Icons.business_outlined,
+                              message: 'No customer organizations added yet.',
+                            ),
+                            if (user?.isSuperAdmin == true) ...[
+                              const SizedBox(height: 8),
+                              FilledButton.icon(
+                                onPressed: _createOrgDialog,
+                                icon: const Icon(Icons.add_business),
+                                label: const Text('New School / College'),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
                     ),
-                    ListView(
+                  )
+                else
+                  ListView.separated(
+                  itemCount: _orgs.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 8),
+                  itemBuilder: (_, i) {
+                    final o = _orgs[i];
+                    final isCurrent = o['id'] == ref.watch(authProvider).activeOrg?.id;
+                    final status = o['status']?.toString() ?? 'active';
+                    final isSuspended = status == 'suspended';
+                    return ResponsiveEntityCard(
+                      leading: BrandLogoAvatar(networkLogoUrl: o['logoUrl']?.toString()),
+                      title: Text('${o['crmTitle']} (${o['code']})'),
+                      subtitle: Text('${o['name']} • Mode: ${o['institutionType']}'),
+                      trailingWidgets: [
+                        StatusBadge(status),
+                        if (user?.isSuperAdmin == true) ...[
+                          if (!isCurrent)
+                            OutlinedButton(
+                              onPressed: () => ref.read(authProvider.notifier).switchOrganization('${o['id']}'),
+                              child: const Text('Switch'),
+                            ),
+                          OutlinedButton(
+                            onPressed: () => _toggleOrgStatus(o),
+                            child: Text(isSuspended ? 'Activate' : 'Suspend'),
+                          ),
+                          if (_orgs.length > 1)
+                            IconButton(
+                              tooltip: 'Delete Organization Account',
+                              icon: const Icon(Icons.delete_outline, color: Color(0xFFB91C1C)),
+                              onPressed: () => _deleteOrgDialog(o),
+                            ),
+                        ],
+                      ],
+                    );
+                  },
+                ),
+                ListView(
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
                         Text('Branches / Campuses', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
-                        const SizedBox(height: 8),
-                        ..._branches.map((b) => Card(
-                              margin: const EdgeInsets.only(bottom: 8),
-                              child: ListTile(
-                                title: Text('${b['name']} (${b['code']})'),
-                                subtitle: Text('${b['address'] ?? '-'} • ${b['phone'] ?? ''}'),
-                                trailing: b['is_main'] == 1 ? const StatusBadge('active') : null,
-                              ),
-                            )),
-                        const SizedBox(height: 16),
-                        Text('Academic Sessions', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
-                        const SizedBox(height: 8),
-                        ..._sessions.map((s) => Card(
-                              margin: const EdgeInsets.only(bottom: 8),
-                              child: ListTile(
-                                title: Text('${s['name']}'),
-                                subtitle: Text('${s['start_date']} to ${s['end_date']}'),
-                                trailing: s['is_active'] == 1 ? const StatusBadge('active') : const StatusBadge('pending'),
-                              ),
-                            )),
+                        if (user?.isSuperAdmin == true && ref.watch(authProvider).activeOrg != null)
+                          OutlinedButton.icon(
+                            onPressed: _addBranchDialog,
+                            icon: const Icon(Icons.add, size: 17),
+                            label: const Text('Add Branch'),
+                          ),
                       ],
                     ),
+                    const SizedBox(height: 8),
+                    if (_branches.isEmpty)
+                      const EmptyState(icon: Icons.apartment_outlined, message: 'No branches yet. Create an organization first.')
+                    else
+                      ..._branches.map((b) => ResponsiveEntityCard(
+                            margin: const EdgeInsets.only(bottom: 8),
+                            title: Text('${b['name']} (${b['code']})'),
+                            subtitle: Text('${b['address'] ?? '-'} • ${b['phone'] ?? ''}'),
+                            trailingWidgets: [if (b['is_main'] == 1) const StatusBadge('active')],
+                          )),
+                    const SizedBox(height: 16),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('Academic Sessions', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                        if (user?.isSuperAdmin == true && ref.watch(authProvider).activeOrg != null)
+                          OutlinedButton.icon(
+                            onPressed: _addSessionDialog,
+                            icon: const Icon(Icons.add, size: 17),
+                            label: const Text('New Session'),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    if (_sessions.isEmpty)
+                      const EmptyState(icon: Icons.calendar_month_outlined, message: 'No academic sessions yet.')
+                    else
+                      ..._sessions.map((s) => ResponsiveEntityCard(
+                            margin: const EdgeInsets.only(bottom: 8),
+                            title: Text('${s['name']}'),
+                            subtitle: Text('${s['start_date']} to ${s['end_date']}'),
+                            trailingWidgets: [
+                              s['is_active'] == 1 ? const StatusBadge('active') : const StatusBadge('pending'),
+                              if (user?.isSuperAdmin == true && s['is_active'] != 1)
+                                OutlinedButton(
+                                  onPressed: () => _activateSession(s),
+                                  child: const Text('Activate'),
+                                ),
+                            ],
+                          )),
                   ],
                 ),
-        ),
-      ],
+              ],
+            ),
     );
   }
 }

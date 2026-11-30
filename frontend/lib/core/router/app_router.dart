@@ -8,7 +8,6 @@ import '../../features/attendance/attendance_screen.dart';
 import '../../features/auth/login_screen.dart';
 import '../../features/dashboard/dashboard_screen.dart';
 import '../../features/employees/employees_screen.dart';
-import '../../features/exams/exams_screen.dart';
 import '../../features/fees/fees_screen.dart';
 import '../../features/hr/hr_screen.dart';
 import '../../features/organizations/organizations_screen.dart';
@@ -31,7 +30,7 @@ final routerProvider = Provider<GoRouter>((ref) {
 
       final user = auth.user!;
       final loc = state.matchedLocation;
-      if (loc.startsWith('/fees') && !user.canManageFees) return '/dashboard';
+      if (loc.startsWith('/fees') && !user.canViewFees) return '/dashboard';
       if (loc.startsWith('/organizations') && !user.isSuperAdmin) return '/dashboard';
       if (loc.startsWith('/users-access') && !user.canManageUsers) return '/dashboard';
       if (loc.startsWith('/leads') && !user.canViewLeads) return '/dashboard';
@@ -39,9 +38,8 @@ final routerProvider = Provider<GoRouter>((ref) {
       if (loc.startsWith('/academics') && !user.canViewAcademics) return '/dashboard';
       if (loc.startsWith('/students') && !user.canViewStudents) return '/dashboard';
       if (loc.startsWith('/employees') && !user.canViewEmployees) return '/dashboard';
-      if (loc.startsWith('/attendance') && !user.canViewEmployeeAttendance) return '/dashboard';
+      if (loc.startsWith('/attendance') && !user.canViewAttendance) return '/dashboard';
       if (loc.startsWith('/hr') && !user.canAccessHrScreen) return '/dashboard';
-      if (loc.startsWith('/exams') && !user.canAccessExamsScreen) return '/dashboard';
 
       return null;
     },
@@ -62,7 +60,6 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(path: '/employees', builder: (_, _) => const EmployeesScreen()),
           GoRoute(path: '/attendance', builder: (_, _) => const AttendanceScreen()),
           GoRoute(path: '/hr', builder: (_, _) => const HrScreen()),
-          GoRoute(path: '/exams', builder: (_, _) => const ExamsScreen()),
           GoRoute(path: '/users-access', builder: (_, _) => const UsersAndAccessScreen()),
           GoRoute(path: '/organizations', builder: (_, _) => const OrganizationsScreen()),
         ],

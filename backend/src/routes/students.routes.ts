@@ -1,16 +1,48 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
+import { isAdminRole, userHasPermission } from '../config/permissions.js';
 import { getDb, withTransaction } from '../db/connection.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requirePermission } from '../middleware/rbac.js';
 import { requireTenant } from '../middleware/tenant.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { NotFoundError } from '../utils/errors.js';
-import { nextSequenceNo } from '../utils/validation.js';
+import { buildPaginatedResponse, parsePagination } from '../utils/pagination.js';
+import { assertOrgScoped, nextSequenceNo, unlinkSafe } from '../utils/validation.js';
 
 export const studentsRouter = Router();
 studentsRouter.use(requireAuth, requireTenant);
+
+const STUDENT_READ_PERMS = [
+  'students.view',
+  'students.manage',
+  'students.documents.view',
+  'students.documents.manage',
+  'students.documents.verify',
+  'admissions.view',
+  'admissions.manage',
+  'academics.view',
+  'academics.manage',
+  'attendance.students.view',
+  'attendance.students.mark',
+  'fees.view',
+  'fees.invoices.manage',
+  'fees.payments.collect',
+];
+
+const STUDENT_DETAIL_PERMS = [
+  'students.view',
+  'students.manage',
+  'students.documents.view',
+  'students.documents.manage',
+  'students.documents.verify',
+  'admissions.view',
+  'admissions.manage',
+  'fees.view',
+  'fees.invoices.manage',
+  'fees.payments.collect',
+];
 
 const studentSchema = z.object({
   branchId: z.string().optional(),
@@ -45,52 +77,128 @@ const studentSchema = z.object({
 
 studentsRouter.get(
   '/',
+  requirePermission(...STUDENT_READ_PERMS),
   asyncHandler((req, res) => {
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : null;
     const cohortId = typeof req.query.cohortId === 'string' ? req.query.cohortId : null;
     const programId = typeof req.query.programId === 'string' ? req.query.programId : null;
     const status = typeof req.query.status === 'string' ? req.query.status : null;
+    const paging = parsePagination(req.query as Record<string, unknown>, 100, 500);
 
     const params: unknown[] = [req.tenantId];
-    let sql = `
-      SELECT s.*, p.name AS program_name, c.name AS cohort_name, b.name AS branch_name, ses.name AS session_name,
-             (SELECT COUNT(*) FROM documents d WHERE d.entity_type = 'student' AND d.entity_id = s.id AND d.verification_status = 'verified') AS verified_docs_count,
-             (SELECT COUNT(*) FROM documents d WHERE d.entity_type = 'student' AND d.entity_id = s.id) AS total_docs_count,
-             (SELECT COALESCE(SUM(total_amount - discount_amount + fine_amount - paid_amount), 0)
-              FROM fee_invoices i WHERE i.student_id = s.id AND i.status != 'waived') AS pending_fee_balance
-      FROM students s
-      LEFT JOIN academic_programs p ON p.id = s.program_id
-      LEFT JOIN academic_cohorts c ON c.id = s.cohort_id
-      LEFT JOIN branches b ON b.id = s.branch_id
-      LEFT JOIN academic_sessions ses ON ses.id = s.session_id
-      WHERE s.organization_id = ?
-    `;
+    let whereSql = 'WHERE s.organization_id = ?';
     if (cohortId) {
-      sql += ' AND s.cohort_id = ?';
+      whereSql += ' AND s.cohort_id = ?';
       params.push(cohortId);
     }
     if (programId) {
-      sql += ' AND s.program_id = ?';
+      whereSql += ' AND s.program_id = ?';
       params.push(programId);
     }
     if (status) {
-      sql += ' AND s.status = ?';
+      whereSql += ' AND s.status = ?';
       params.push(status);
     }
     if (search) {
-      sql += ' AND (s.first_name LIKE ? OR s.last_name LIKE ? OR s.admission_no LIKE ? OR s.phone LIKE ?)';
+      whereSql += ' AND (s.first_name LIKE ? OR s.last_name LIKE ? OR s.admission_no LIKE ? OR s.phone LIKE ?)';
       const like = `%${search}%`;
       params.push(like, like, like, like);
     }
-    sql += ' ORDER BY s.created_at DESC';
-    res.json({ items: getDb().prepare(sql).all(...params) });
+
+    const db = getDb();
+    const user = req.user!;
+    const isAdmin = isAdminRole(user.role);
+    const hasAny = (...perms: string[]) => isAdmin || perms.some((p) => userHasPermission(user, p));
+    const canSeeFullProfile = hasAny(
+      'students.view',
+      'students.manage',
+      'students.documents.view',
+      'students.documents.manage',
+      'students.documents.verify',
+      'admissions.view',
+      'admissions.manage',
+      'fees.view',
+      'fees.invoices.manage',
+      'fees.payments.collect',
+    );
+    const canSeeDocsCount = hasAny(
+      'students.view',
+      'students.manage',
+      'students.documents.view',
+      'students.documents.manage',
+      'students.documents.verify',
+    );
+    const canSeeFeeBalance = hasAny('fees.view', 'fees.invoices.manage', 'fees.payments.collect');
+
+    const total = (db.prepare(`SELECT COUNT(*) AS cnt FROM students s ${whereSql}`).get(...params) as { cnt: number }).cnt;
+
+    const docsSelect = canSeeDocsCount
+      ? `, (SELECT COUNT(*) FROM documents d
+           WHERE d.organization_id = p0.organization_id AND d.entity_type = 'student' AND d.entity_id = p0.id AND d.verification_status = 'verified') AS verified_docs_count,
+         (SELECT COUNT(*) FROM documents d
+           WHERE d.organization_id = p0.organization_id AND d.entity_type = 'student' AND d.entity_id = p0.id) AS total_docs_count`
+      : '';
+    const feeSelect = canSeeFeeBalance
+      ? `, (SELECT COALESCE(SUM(i.total_amount - i.discount_amount + i.fine_amount - i.paid_amount), 0)
+           FROM fee_invoices i
+           WHERE i.organization_id = p0.organization_id AND i.student_id = p0.id AND i.status != 'waived') AS pending_fee_balance`
+      : '';
+
+    const sql = canSeeFullProfile
+      ? `
+        WITH paged AS (
+          SELECT s.*
+          FROM students s
+          ${whereSql}
+          ORDER BY s.created_at DESC
+          LIMIT ? OFFSET ?
+        )
+        SELECT p0.*, pr.name AS program_name, c.name AS cohort_name, b.name AS branch_name, ses.name AS session_name
+               ${docsSelect}
+               ${feeSelect}
+        FROM paged p0
+        LEFT JOIN academic_programs pr ON pr.id = p0.program_id
+        LEFT JOIN academic_cohorts c ON c.id = p0.cohort_id
+        LEFT JOIN branches b ON b.id = p0.branch_id
+        LEFT JOIN academic_sessions ses ON ses.id = p0.session_id
+        ORDER BY p0.created_at DESC
+      `
+      : `
+        WITH paged AS (
+          SELECT s.id, s.organization_id, s.branch_id, s.session_id, s.program_id, s.cohort_id,
+                 s.academic_year, s.semester, s.admission_no, s.roll_no, s.first_name, s.last_name,
+                 s.status, s.created_at
+          FROM students s
+          ${whereSql}
+          ORDER BY s.created_at DESC
+          LIMIT ? OFFSET ?
+        )
+        SELECT p0.*, pr.name AS program_name, c.name AS cohort_name, b.name AS branch_name, ses.name AS session_name
+        FROM paged p0
+        LEFT JOIN academic_programs pr ON pr.id = p0.program_id
+        LEFT JOIN academic_cohorts c ON c.id = p0.cohort_id
+        LEFT JOIN branches b ON b.id = p0.branch_id
+        LEFT JOIN academic_sessions ses ON ses.id = p0.session_id
+        ORDER BY p0.created_at DESC
+      `;
+    const items = db.prepare(sql).all(...params, paging.limit, paging.offset);
+    res.json(buildPaginatedResponse(items, total, paging));
   }),
 );
 
 studentsRouter.get(
   '/:id',
+  requirePermission(...STUDENT_DETAIL_PERMS),
   asyncHandler((req, res) => {
     const db = getDb();
+    const user = req.user!;
+    const isAdmin = isAdminRole(user.role);
+    const hasAny = (...perms: string[]) => isAdmin || perms.some((p) => userHasPermission(user, p));
+    const canViewProfile = hasAny('students.view', 'students.manage', 'admissions.view', 'admissions.manage');
+    const canViewDocs = hasAny('students.view', 'students.manage', 'students.documents.view', 'students.documents.manage', 'students.documents.verify');
+    const canViewFees = hasAny('fees.view', 'fees.invoices.manage', 'fees.payments.collect');
+    const canViewAttendance = hasAny('students.view', 'students.manage', 'attendance.students.view', 'attendance.students.mark');
+
     const student = db
       .prepare(
         `SELECT s.*, p.name AS program_name, c.name AS cohort_name, b.name AS branch_name, ses.name AS session_name
@@ -101,51 +209,45 @@ studentsRouter.get(
          LEFT JOIN academic_sessions ses ON ses.id = s.session_id
          WHERE s.id = ? AND s.organization_id = ?`,
       )
-      .get(req.params.id, req.tenantId);
+      .get(req.params.id, req.tenantId) as Record<string, unknown> | undefined;
 
     if (!student) throw new NotFoundError('Student not found');
+    if (!canViewProfile) {
+      delete student.gov_id_number;
+      delete student.address;
+    }
 
-    const guardians = db
-      .prepare('SELECT * FROM student_guardians WHERE student_id = ? AND organization_id = ? ORDER BY is_primary DESC')
-      .all(req.params.id, req.tenantId);
+    const guardians = canViewProfile
+      ? db
+          .prepare('SELECT * FROM student_guardians WHERE student_id = ? AND organization_id = ? ORDER BY is_primary DESC')
+          .all(req.params.id, req.tenantId)
+      : [];
 
-    const documents = db
-      .prepare("SELECT * FROM documents WHERE entity_type = 'student' AND entity_id = ? AND organization_id = ? ORDER BY created_at DESC")
-      .all(req.params.id, req.tenantId);
+    const documents = canViewDocs
+      ? db
+          .prepare("SELECT * FROM documents WHERE entity_type = 'student' AND entity_id = ? AND organization_id = ? ORDER BY created_at DESC")
+          .all(req.params.id, req.tenantId)
+      : [];
 
-    const invoices = db
-      .prepare('SELECT * FROM fee_invoices WHERE student_id = ? AND organization_id = ? ORDER BY created_at DESC')
-      .all(req.params.id, req.tenantId);
+    const invoices = canViewFees
+      ? db.prepare('SELECT * FROM fee_invoices WHERE student_id = ? AND organization_id = ? ORDER BY created_at DESC').all(req.params.id, req.tenantId)
+      : [];
 
-    const payments = db
-      .prepare('SELECT * FROM fee_payments WHERE student_id = ? AND organization_id = ? ORDER BY paid_at DESC')
-      .all(req.params.id, req.tenantId);
+    const payments = canViewFees
+      ? db.prepare('SELECT * FROM fee_payments WHERE student_id = ? AND organization_id = ? ORDER BY paid_at DESC').all(req.params.id, req.tenantId)
+      : [];
 
-    const attendanceSummary = db
-      .prepare(
-        `SELECT COUNT(*) AS total_days,
-                SUM(CASE WHEN status IN ('present', 'late') THEN 1 ELSE 0 END) AS attended_days,
-                SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) AS absent_days
-         FROM student_attendance
-         WHERE student_id = ? AND organization_id = ?`,
-      )
-      .get(req.params.id, req.tenantId);
-
-    const examMarks = db
-      .prepare(
-        `SELECT em.*, ex.name AS exam_name, sub.name AS subject_name, sub.code AS subject_code, es.max_marks, es.passing_marks
-         FROM exam_marks em
-         JOIN exams ex ON ex.id = em.exam_id
-         JOIN subjects sub ON sub.id = em.subject_id
-         LEFT JOIN exam_subjects es ON es.exam_id = em.exam_id AND es.subject_id = em.subject_id
-         WHERE em.student_id = ? AND em.organization_id = ?
-         ORDER BY ex.start_date DESC`,
-      )
-      .all(req.params.id, req.tenantId);
-
-    const certificates = db
-      .prepare('SELECT * FROM certificates WHERE student_id = ? AND organization_id = ? ORDER BY created_at DESC')
-      .all(req.params.id, req.tenantId);
+    const attendanceSummary = canViewAttendance
+      ? db
+          .prepare(
+            `SELECT COUNT(*) AS total_days,
+                    SUM(CASE WHEN status IN ('present', 'late') THEN 1 ELSE 0 END) AS attended_days,
+                    SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) AS absent_days
+             FROM student_attendance
+             WHERE student_id = ? AND organization_id = ?`,
+          )
+          .get(req.params.id, req.tenantId)
+      : null;
 
     res.json({
       student,
@@ -154,8 +256,6 @@ studentsRouter.get(
       invoices,
       payments,
       attendanceSummary,
-      examMarks,
-      certificates,
     });
   }),
 );
@@ -167,6 +267,11 @@ studentsRouter.post(
     const data = studentSchema.parse(req.body);
     const id = uuidv4();
     withTransaction((db) => {
+      assertOrgScoped(db, 'branches', data.branchId, req.tenantId!, 'Branch');
+      assertOrgScoped(db, 'academic_sessions', data.sessionId, req.tenantId!, 'Academic session');
+      assertOrgScoped(db, 'academic_programs', data.programId, req.tenantId!, 'Program');
+      assertOrgScoped(db, 'academic_cohorts', data.cohortId, req.tenantId!, 'Cohort');
+
       const admissionNo = data.admissionNo?.trim() || nextSequenceNo(db, 'students', 'admission_no', req.tenantId!, 'ADM');
       db.prepare(`
         INSERT INTO students (
@@ -221,8 +326,40 @@ studentsRouter.patch(
   asyncHandler((req, res) => {
     const data = studentSchema.partial().parse(req.body);
     const db = getDb();
-    const existing = db.prepare('SELECT id FROM students WHERE id = ? AND organization_id = ?').get(req.params.id, req.tenantId);
+    const existing = db
+      .prepare(
+        `SELECT id, academic_year, semester, roll_no, dob, gender, blood_group, gov_id_number,
+                email, address, city, state, postal_code, previous_institution, previous_score
+         FROM students WHERE id = ? AND organization_id = ?`,
+      )
+      .get(req.params.id, req.tenantId) as
+      | {
+          id: string;
+          academic_year: string | null;
+          semester: string | null;
+          roll_no: string | null;
+          dob: string | null;
+          gender: string | null;
+          blood_group: string | null;
+          gov_id_number: string | null;
+          email: string | null;
+          address: string | null;
+          city: string | null;
+          state: string | null;
+          postal_code: string | null;
+          previous_institution: string | null;
+          previous_score: string | null;
+        }
+      | undefined;
     if (!existing) throw new NotFoundError('Student not found');
+
+    assertOrgScoped(db, 'branches', data.branchId, req.tenantId!, 'Branch');
+    assertOrgScoped(db, 'academic_sessions', data.sessionId, req.tenantId!, 'Academic session');
+    assertOrgScoped(db, 'academic_programs', data.programId, req.tenantId!, 'Program');
+    assertOrgScoped(db, 'academic_cohorts', data.cohortId, req.tenantId!, 'Cohort');
+
+    const nextNullable = (val: string | undefined, prev: string | null) =>
+      val === undefined ? prev : val.trim() || null;
 
     db.prepare(`
       UPDATE students SET
@@ -230,24 +367,24 @@ studentsRouter.patch(
         session_id = COALESCE(?, session_id),
         program_id = COALESCE(?, program_id),
         cohort_id = COALESCE(?, cohort_id),
-        academic_year = COALESCE(?, academic_year),
-        semester = COALESCE(?, semester),
+        academic_year = ?,
+        semester = ?,
         admission_no = COALESCE(?, admission_no),
-        roll_no = COALESCE(?, roll_no),
+        roll_no = ?,
         first_name = COALESCE(?, first_name),
         last_name = COALESCE(?, last_name),
-        dob = COALESCE(?, dob),
-        gender = COALESCE(?, gender),
-        blood_group = COALESCE(?, blood_group),
-        gov_id_number = COALESCE(?, gov_id_number),
-        email = COALESCE(?, email),
+        dob = ?,
+        gender = ?,
+        blood_group = ?,
+        gov_id_number = ?,
+        email = ?,
         phone = COALESCE(?, phone),
-        address = COALESCE(?, address),
-        city = COALESCE(?, city),
-        state = COALESCE(?, state),
-        postal_code = COALESCE(?, postal_code),
-        previous_institution = COALESCE(?, previous_institution),
-        previous_score = COALESCE(?, previous_score),
+        address = ?,
+        city = ?,
+        state = ?,
+        postal_code = ?,
+        previous_institution = ?,
+        previous_score = ?,
         admission_date = COALESCE(?, admission_date),
         status = COALESCE(?, status)
       WHERE id = ? AND organization_id = ?
@@ -256,24 +393,24 @@ studentsRouter.patch(
       data.sessionId ?? null,
       data.programId ?? null,
       data.cohortId ?? null,
-      data.academicYear ?? null,
-      data.semester ?? null,
+      nextNullable(data.academicYear, existing.academic_year),
+      nextNullable(data.semester, existing.semester),
       data.admissionNo?.trim() || null,
-      data.rollNo ?? null,
-      data.firstName ?? null,
-      data.lastName ?? null,
-      data.dob ?? null,
-      data.gender ?? null,
-      data.bloodGroup ?? null,
-      data.govIdNumber ?? null,
-      data.email ?? null,
-      data.phone ?? null,
-      data.address ?? null,
-      data.city ?? null,
-      data.state ?? null,
-      data.postalCode ?? null,
-      data.previousInstitution ?? null,
-      data.previousScore ?? null,
+      nextNullable(data.rollNo, existing.roll_no),
+      data.firstName?.trim() || null,
+      data.lastName?.trim() || null,
+      nextNullable(data.dob, existing.dob),
+      nextNullable(data.gender, existing.gender),
+      nextNullable(data.bloodGroup, existing.blood_group),
+      nextNullable(data.govIdNumber, existing.gov_id_number),
+      nextNullable(data.email, existing.email),
+      data.phone?.trim() || null,
+      nextNullable(data.address, existing.address),
+      nextNullable(data.city, existing.city),
+      nextNullable(data.state, existing.state),
+      nextNullable(data.postalCode, existing.postal_code),
+      nextNullable(data.previousInstitution, existing.previous_institution),
+      nextNullable(data.previousScore, existing.previous_score),
       data.admissionDate ?? null,
       data.status ?? null,
       req.params.id,
@@ -312,7 +449,14 @@ studentsRouter.delete(
   '/:id',
   requirePermission('students.manage'),
   asyncHandler((req, res) => {
+    let docPaths: string[] = [];
     const deleted = withTransaction((db) => {
+      docPaths = (
+        db
+          .prepare("SELECT stored_path FROM documents WHERE entity_type = 'student' AND entity_id = ? AND organization_id = ?")
+          .all(req.params.id, req.tenantId) as Array<{ stored_path: string }>
+      ).map((d) => d.stored_path);
+
       db.prepare("DELETE FROM documents WHERE entity_type = 'student' AND entity_id = ? AND organization_id = ?").run(
         req.params.id,
         req.tenantId,
@@ -321,6 +465,9 @@ studentsRouter.delete(
       return info.changes;
     });
     if (deleted === 0) throw new NotFoundError('Student not found');
+    for (const p of docPaths) {
+      unlinkSafe(p);
+    }
     res.json({ deleted: true });
   }),
 );

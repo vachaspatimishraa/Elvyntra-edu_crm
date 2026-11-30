@@ -12,4 +12,5 @@ frontend/.dart_tool/
 frontend/.flutter-plugins*
 frontend/windows/flutter/ephemeral/
 frontend/linux/flutter/ephemeral/
+backups/
 .DS_Store

@@ -1,16 +1,34 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
+import { isAdminRole, userHasPermission } from '../config/permissions.js';
 import { getDb, withTransaction } from '../db/connection.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requirePermission } from '../middleware/rbac.js';
 import { requireTenant } from '../middleware/tenant.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { NotFoundError } from '../utils/errors.js';
-import { nextSequenceNo } from '../utils/validation.js';
+import { buildPaginatedResponse, parsePagination } from '../utils/pagination.js';
+import { assertOrgScoped, nextSequenceNo, unlinkSafe } from '../utils/validation.js';
 
 export const employeesRouter = Router();
 employeesRouter.use(requireAuth, requireTenant);
+
+const EMPLOYEE_LIST_PERMS = [
+  'employees.view',
+  'employees.manage',
+  'employees.documents.view',
+  'employees.documents.manage',
+  'employees.documents.verify',
+  'attendance.employees.view',
+  'attendance.employees.manage',
+  'leaves.approve',
+  'payroll.view',
+  'payroll.salary.manage',
+  'payroll.run',
+  'academics.view',
+  'academics.manage',
+];
 
 const employeeSchema = z.object({
   branchId: z.string().optional(),
@@ -41,86 +59,180 @@ const employeeSchema = z.object({
 
 employeesRouter.get(
   '/',
+  requirePermission(...EMPLOYEE_LIST_PERMS),
   asyncHandler((req, res) => {
     const search = typeof req.query.search === 'string' ? req.query.search.trim() : null;
     const department = typeof req.query.department === 'string' ? req.query.department : null;
     const employeeType = typeof req.query.employeeType === 'string' ? req.query.employeeType : null;
+    const paging = parsePagination(req.query as Record<string, unknown>, 100, 500);
+
+    const user = req.user!;
+    const isAdmin = isAdminRole(user.role);
+    const hasAny = (...perms: string[]) => isAdmin || perms.some((p) => userHasPermission(user, p));
+    const canSeeProfile = hasAny('employees.view', 'employees.manage', 'leaves.approve');
+    const canSeeSalary = hasAny('payroll.view', 'payroll.salary.manage', 'payroll.run');
+    const canSeeBankTax = hasAny('employees.manage', 'payroll.view', 'payroll.salary.manage', 'payroll.run');
+    const canSeeDocsCount = hasAny(
+      'employees.view',
+      'employees.manage',
+      'employees.documents.view',
+      'employees.documents.manage',
+      'employees.documents.verify',
+    );
 
     const params: unknown[] = [req.tenantId];
-    let sql = `
-      SELECT e.*, b.name AS branch_name,
-             ss.basic_salary, ss.hra, ss.allowances,
-             (SELECT COUNT(*) FROM documents d WHERE d.entity_type = 'employee' AND d.entity_id = e.id AND d.verification_status = 'verified') AS verified_docs_count,
-             (SELECT COUNT(*) FROM documents d WHERE d.entity_type = 'employee' AND d.entity_id = e.id) AS total_docs_count
-      FROM employees e
-      LEFT JOIN branches b ON b.id = e.branch_id
-      LEFT JOIN salary_structures ss ON ss.employee_id = e.id
-      WHERE e.organization_id = ?
-    `;
+    let whereSql = 'WHERE e.organization_id = ?';
     if (department) {
-      sql += ' AND e.department = ?';
+      whereSql += ' AND e.department = ?';
       params.push(department);
     }
     if (employeeType) {
-      sql += ' AND e.employee_type = ?';
+      whereSql += ' AND e.employee_type = ?';
       params.push(employeeType);
     }
     if (search) {
-      sql += ' AND (e.first_name LIKE ? OR e.last_name LIKE ? OR e.employee_code LIKE ? OR e.department LIKE ?)';
+      whereSql += ' AND (e.first_name LIKE ? OR e.last_name LIKE ? OR e.employee_code LIKE ? OR e.department LIKE ?)';
       const like = `%${search}%`;
       params.push(like, like, like, like);
     }
-    sql += ' ORDER BY e.created_at DESC';
-    res.json({ items: getDb().prepare(sql).all(...params) });
+
+    const db = getDb();
+    const total = (db.prepare(`SELECT COUNT(*) AS cnt FROM employees e ${whereSql}`).get(...params) as { cnt: number }).cnt;
+
+    const sql =
+      canSeeProfile || canSeeSalary
+        ? `
+        WITH paged AS (
+          SELECT e.id, e.organization_id, e.branch_id, e.user_id, e.employee_code, e.first_name, e.last_name,
+                 e.email, e.phone, e.dob, e.gender, e.department, e.designation, e.employee_type, e.employment_status,
+                 e.joining_date, e.qualification, e.specialization, e.address, e.created_at
+                 ${canSeeBankTax ? ', e.bank_name, e.account_number_masked, e.ifsc_or_routing, e.tax_id' : ''}
+          FROM employees e
+          ${whereSql}
+          ORDER BY e.created_at DESC
+          LIMIT ? OFFSET ?
+        )
+        SELECT p0.*, b.name AS branch_name
+               ${canSeeSalary ? ', ss.basic_salary, ss.hra, ss.allowances' : ''}
+               ${
+                 canSeeDocsCount
+                   ? `, (SELECT COUNT(*) FROM documents d
+                        WHERE d.organization_id = p0.organization_id AND d.entity_type = 'employee' AND d.entity_id = p0.id AND d.verification_status = 'verified') AS verified_docs_count,
+                      (SELECT COUNT(*) FROM documents d
+                        WHERE d.organization_id = p0.organization_id AND d.entity_type = 'employee' AND d.entity_id = p0.id) AS total_docs_count`
+                   : ''
+               }
+        FROM paged p0
+        LEFT JOIN branches b ON b.id = p0.branch_id
+        ${canSeeSalary ? 'LEFT JOIN salary_structures ss ON ss.employee_id = p0.id' : ''}
+        ORDER BY p0.created_at DESC
+      `
+        : `
+        SELECT e.id, e.organization_id, e.branch_id, e.employee_code, e.first_name, e.last_name,
+               e.department, e.designation, e.employee_type, e.employment_status
+        FROM employees e
+        ${whereSql}
+        ORDER BY e.created_at DESC
+        LIMIT ? OFFSET ?
+      `;
+
+    const items = db.prepare(sql).all(...params, paging.limit, paging.offset);
+    res.json(buildPaginatedResponse(items, total, paging));
   }),
 );
 
 employeesRouter.get(
   '/:id',
+  requirePermission('employees.view', 'employees.manage', 'employees.documents.view', 'employees.documents.manage', 'employees.documents.verify'),
   asyncHandler((req, res) => {
     const db = getDb();
-    const employee = db
+    const user = req.user!;
+    const isAdmin = isAdminRole(user.role);
+    const hasAny = (...perms: string[]) => isAdmin || perms.some((p) => userHasPermission(user, p));
+    const canViewProfile = hasAny('employees.view', 'employees.manage');
+    const canViewDocs = hasAny('employees.view', 'employees.manage', 'employees.documents.view', 'employees.documents.manage', 'employees.documents.verify');
+    const canViewSalary = hasAny('payroll.view', 'payroll.salary.manage', 'payroll.run');
+    const canViewBankTax = hasAny('employees.manage', 'payroll.view', 'payroll.salary.manage', 'payroll.run');
+    const canViewAttendance = hasAny('attendance.employees.view', 'attendance.employees.manage');
+    const canViewLeaves = hasAny('leaves.view', 'leaves.approve');
+
+    const empRow = db
       .prepare(
         `SELECT e.*, b.name AS branch_name
          FROM employees e
          LEFT JOIN branches b ON b.id = e.branch_id
          WHERE e.id = ? AND e.organization_id = ?`,
       )
-      .get(req.params.id, req.tenantId);
+      .get(req.params.id, req.tenantId) as Record<string, unknown> | undefined;
 
-    if (!employee) throw new NotFoundError('Employee not found');
+    if (!empRow) throw new NotFoundError('Employee not found');
 
-    const documents = db
-      .prepare("SELECT * FROM documents WHERE entity_type = 'employee' AND entity_id = ? AND organization_id = ? ORDER BY created_at DESC")
-      .all(req.params.id, req.tenantId);
+    const employee = canViewProfile
+      ? (() => {
+          const copy = { ...empRow };
+          if (!canViewBankTax) {
+            delete copy.bank_name;
+            delete copy.account_number_masked;
+            delete copy.ifsc_or_routing;
+            delete copy.tax_id;
+          }
+          return copy;
+        })()
+      : {
+          id: empRow.id,
+          organization_id: empRow.organization_id,
+          branch_id: empRow.branch_id,
+          branch_name: empRow.branch_name,
+          employee_code: empRow.employee_code,
+          first_name: empRow.first_name,
+          last_name: empRow.last_name,
+          department: empRow.department,
+          designation: empRow.designation,
+          employee_type: empRow.employee_type,
+          employment_status: empRow.employment_status,
+        };
 
-    const salaryStructure = db
-      .prepare('SELECT * FROM salary_structures WHERE employee_id = ? AND organization_id = ?')
-      .get(req.params.id, req.tenantId);
+    const documents = canViewDocs
+      ? db
+          .prepare("SELECT * FROM documents WHERE entity_type = 'employee' AND entity_id = ? AND organization_id = ? ORDER BY created_at DESC")
+          .all(req.params.id, req.tenantId)
+      : [];
 
-    const attendance = db
-      .prepare('SELECT * FROM employee_attendance WHERE employee_id = ? AND organization_id = ? ORDER BY attendance_date DESC LIMIT 30')
-      .all(req.params.id, req.tenantId);
+    const salaryStructure = canViewSalary
+      ? db
+          .prepare('SELECT * FROM salary_structures WHERE employee_id = ? AND organization_id = ?')
+          .get(req.params.id, req.tenantId)
+      : null;
 
-    const leaves = db
-      .prepare(
-        `SELECT lr.*, lt.name AS leave_type_name
-         FROM leave_requests lr
-         JOIN leave_types lt ON lt.id = lr.leave_type_id
-         WHERE lr.employee_id = ? AND lr.organization_id = ?
-         ORDER BY lr.created_at DESC`,
-      )
-      .all(req.params.id, req.tenantId);
+    const attendance = canViewAttendance
+      ? db
+          .prepare('SELECT * FROM employee_attendance WHERE employee_id = ? AND organization_id = ? ORDER BY attendance_date DESC LIMIT 30')
+          .all(req.params.id, req.tenantId)
+      : [];
 
-    const payslips = db
-      .prepare(
-        `SELECT pi.*, pr.month, pr.year, pr.status AS run_status
-         FROM payroll_items pi
-         JOIN payroll_runs pr ON pr.id = pi.payroll_run_id
-         WHERE pi.employee_id = ? AND pi.organization_id = ?
-         ORDER BY pr.year DESC, pr.month DESC`,
-      )
-      .all(req.params.id, req.tenantId);
+    const leaves = canViewLeaves
+      ? db
+          .prepare(
+            `SELECT lr.*, lt.name AS leave_type_name
+             FROM leave_requests lr
+             JOIN leave_types lt ON lt.id = lr.leave_type_id
+             WHERE lr.employee_id = ? AND lr.organization_id = ?
+             ORDER BY lr.created_at DESC`,
+          )
+          .all(req.params.id, req.tenantId)
+      : [];
+
+    const payslips = canViewSalary
+      ? db
+          .prepare(
+            `SELECT pi.*, pr.month, pr.year, pr.status AS run_status
+             FROM payroll_items pi
+             JOIN payroll_runs pr ON pr.id = pi.payroll_run_id
+             WHERE pi.employee_id = ? AND pi.organization_id = ?
+             ORDER BY pr.year DESC, pr.month DESC`,
+          )
+          .all(req.params.id, req.tenantId)
+      : [];
 
     res.json({ employee, documents, salaryStructure, attendance, leaves, payslips });
   }),
@@ -134,6 +246,8 @@ employeesRouter.post(
     const id = uuidv4();
 
     withTransaction((db) => {
+      assertOrgScoped(db, 'branches', data.branchId, req.tenantId!, 'Branch');
+      assertOrgScoped(db, 'users', data.userId, req.tenantId!, 'User');
       const code = data.employeeCode?.trim() || nextSequenceNo(db, 'employees', 'employee_code', req.tenantId!, 'EMP');
       db.prepare(`
         INSERT INTO employees (
@@ -186,10 +300,35 @@ employeesRouter.patch(
   asyncHandler((req, res) => {
     const data = employeeSchema.partial().parse(req.body);
     const db = getDb();
-    const existing = db.prepare('SELECT id, joining_date FROM employees WHERE id = ? AND organization_id = ?').get(req.params.id, req.tenantId) as
-      | { id: string; joining_date: string }
+    const existing = db
+      .prepare(
+        `SELECT id, joining_date, email, dob, gender, qualification, specialization, address,
+                bank_name, account_number_masked, ifsc_or_routing, tax_id
+         FROM employees WHERE id = ? AND organization_id = ?`,
+      )
+      .get(req.params.id, req.tenantId) as
+      | {
+          id: string;
+          joining_date: string;
+          email: string | null;
+          dob: string | null;
+          gender: string | null;
+          qualification: string | null;
+          specialization: string | null;
+          address: string | null;
+          bank_name: string | null;
+          account_number_masked: string | null;
+          ifsc_or_routing: string | null;
+          tax_id: string | null;
+        }
       | undefined;
     if (!existing) throw new NotFoundError('Employee not found');
+
+    assertOrgScoped(db, 'branches', data.branchId, req.tenantId!, 'Branch');
+    assertOrgScoped(db, 'users', data.userId, req.tenantId!, 'User');
+
+    const nextNullable = (val: string | undefined, prev: string | null) =>
+      val === undefined ? prev : val.trim() || null;
 
     withTransaction((tx) => {
       tx.prepare(`
@@ -198,44 +337,44 @@ employeesRouter.patch(
           employee_code = COALESCE(?, employee_code),
           first_name = COALESCE(?, first_name),
           last_name = COALESCE(?, last_name),
-          email = COALESCE(?, email),
+          email = ?,
           phone = COALESCE(?, phone),
-          dob = COALESCE(?, dob),
-          gender = COALESCE(?, gender),
+          dob = ?,
+          gender = ?,
           department = COALESCE(?, department),
           designation = COALESCE(?, designation),
           employee_type = COALESCE(?, employee_type),
           employment_status = COALESCE(?, employment_status),
           joining_date = COALESCE(?, joining_date),
-          qualification = COALESCE(?, qualification),
-          specialization = COALESCE(?, specialization),
-          address = COALESCE(?, address),
-          bank_name = COALESCE(?, bank_name),
-          account_number_masked = COALESCE(?, account_number_masked),
-          ifsc_or_routing = COALESCE(?, ifsc_or_routing),
-          tax_id = COALESCE(?, tax_id)
+          qualification = ?,
+          specialization = ?,
+          address = ?,
+          bank_name = ?,
+          account_number_masked = ?,
+          ifsc_or_routing = ?,
+          tax_id = ?
         WHERE id = ? AND organization_id = ?
       `).run(
         data.branchId ?? null,
         data.employeeCode?.trim() || null,
-        data.firstName ?? null,
-        data.lastName ?? null,
-        data.email === '' ? null : (data.email ?? null),
-        data.phone ?? null,
-        data.dob ?? null,
-        data.gender ?? null,
-        data.department ?? null,
-        data.designation ?? null,
+        data.firstName?.trim() || null,
+        data.lastName?.trim() || null,
+        nextNullable(data.email, existing.email),
+        data.phone?.trim() || null,
+        nextNullable(data.dob, existing.dob),
+        nextNullable(data.gender, existing.gender),
+        data.department?.trim() || null,
+        data.designation?.trim() || null,
         data.employeeType ?? null,
         data.employmentStatus ?? null,
         data.joiningDate ?? null,
-        data.qualification ?? null,
-        data.specialization ?? null,
-        data.address ?? null,
-        data.bankName ?? null,
-        data.accountNumberMasked ?? null,
-        data.ifscOrRouting ?? null,
-        data.taxId ?? null,
+        nextNullable(data.qualification, existing.qualification),
+        nextNullable(data.specialization, existing.specialization),
+        nextNullable(data.address, existing.address),
+        nextNullable(data.bankName, existing.bank_name),
+        nextNullable(data.accountNumberMasked, existing.account_number_masked),
+        nextNullable(data.ifscOrRouting, existing.ifsc_or_routing),
+        nextNullable(data.taxId, existing.tax_id),
         req.params.id,
         req.tenantId,
       );
@@ -277,7 +416,14 @@ employeesRouter.delete(
   '/:id',
   requirePermission('employees.manage'),
   asyncHandler((req, res) => {
+    let docPaths: string[] = [];
     const deleted = withTransaction((db) => {
+      docPaths = (
+        db
+          .prepare("SELECT stored_path FROM documents WHERE entity_type = 'employee' AND entity_id = ? AND organization_id = ?")
+          .all(req.params.id, req.tenantId) as Array<{ stored_path: string }>
+      ).map((d) => d.stored_path);
+
       db.prepare("DELETE FROM documents WHERE entity_type = 'employee' AND entity_id = ? AND organization_id = ?").run(
         req.params.id,
         req.tenantId,
@@ -286,6 +432,9 @@ employeesRouter.delete(
       return info.changes;
     });
     if (deleted === 0) throw new NotFoundError('Employee not found');
+    for (const p of docPaths) {
+      unlinkSafe(p);
+    }
     res.json({ deleted: true });
   }),
 );

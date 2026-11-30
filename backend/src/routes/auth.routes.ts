@@ -7,13 +7,13 @@ import { requireAuth, signAuthToken } from '../middleware/auth.js';
 import type { UserRole } from '../types/express.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { formatDualBranding, type OrganizationRow } from '../utils/branding.js';
-import { AppError, UnauthorizedError } from '../utils/errors.js';
+import { AppError, ForbiddenError, UnauthorizedError } from '../utils/errors.js';
 
 export const authRouter = Router();
 
 const loginSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(4),
+  email: z.string().email().max(254),
+  password: z.string().min(4).max(200),
 });
 
 function buildSessionContext(userId: string, preferredOrgId?: string) {
@@ -46,7 +46,10 @@ function buildSessionContext(userId: string, preferredOrgId?: string) {
     const org = db
       .prepare('SELECT * FROM organizations WHERE id = ?')
       .get(user.organization_id) as OrganizationRow | undefined;
-    if (org) organizations = [org];
+    if (!org || org.status !== 'active') {
+      throw new ForbiddenError('Organization account is suspended. Contact platform support.');
+    }
+    organizations = [org];
   }
 
   const activeOrg =
@@ -89,11 +92,11 @@ function buildSessionContext(userId: string, preferredOrgId?: string) {
 
 authRouter.post(
   '/login',
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
     const { email, password } = loginSchema.parse(req.body);
     const db = getDb();
     const user = db
-      .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)')
+      .prepare('SELECT id, organization_id, role, password_hash, is_active, token_version FROM users WHERE LOWER(email) = LOWER(?)')
       .get(email.trim()) as
       | {
           id: string;
@@ -101,17 +104,28 @@ authRouter.post(
           role: UserRole;
           password_hash: string;
           is_active: number;
+          token_version: number;
         }
       | undefined;
 
-    if (!user || user.is_active !== 1 || !bcrypt.compareSync(password, user.password_hash)) {
+    if (!user || user.is_active !== 1 || !(await bcrypt.compare(password, user.password_hash))) {
       throw new UnauthorizedError('Invalid email or password');
+    }
+
+    if (user.role !== 'super_admin' && user.organization_id) {
+      const orgRow = db
+        .prepare('SELECT status FROM organizations WHERE id = ?')
+        .get(user.organization_id) as { status: string } | undefined;
+      if (!orgRow || orgRow.status !== 'active') {
+        throw new UnauthorizedError('Organization account is suspended. Contact platform support.');
+      }
     }
 
     const token = signAuthToken({
       id: user.id,
       role: user.role,
       organizationId: user.organization_id,
+      tokenVersion: user.token_version,
     });
 
     const context = buildSessionContext(user.id);
@@ -133,23 +147,42 @@ authRouter.get(
 authRouter.post(
   '/change-password',
   requireAuth,
-  asyncHandler((req, res) => {
+  asyncHandler(async (req, res) => {
     const schema = z.object({
-      currentPassword: z.string().min(4),
-      newPassword: z.string().min(6),
+      currentPassword: z.string().min(4).max(200),
+      newPassword: z.string().min(6).max(200),
     });
     const { currentPassword, newPassword } = schema.parse(req.body);
     const db = getDb();
-    const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.user!.id) as {
-      password_hash: string;
-    };
+    const row = db
+      .prepare('SELECT id, role, organization_id, password_hash, token_version FROM users WHERE id = ?')
+      .get(req.user!.id) as
+      | {
+          id: string;
+          role: UserRole;
+          organization_id: string | null;
+          password_hash: string;
+          token_version: number;
+        }
+      | undefined;
+    if (!row) {
+      throw new UnauthorizedError('Account not found');
+    }
 
-    if (!bcrypt.compareSync(currentPassword, row.password_hash)) {
+    if (!(await bcrypt.compare(currentPassword, row.password_hash))) {
       throw new AppError('Current password is incorrect', 400, 'INVALID_PASSWORD');
     }
 
-    const hash = bcrypt.hashSync(newPassword, 10);
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, req.user!.id);
-    res.json({ message: 'Password updated successfully' });
+    const hash = await bcrypt.hash(newPassword, 10);
+    const nextTv = (row.token_version ?? 1) + 1;
+    db.prepare('UPDATE users SET password_hash = ?, token_version = ? WHERE id = ?').run(hash, nextTv, req.user!.id);
+
+    const token = signAuthToken({
+      id: row.id,
+      role: row.role,
+      organizationId: row.organization_id,
+      tokenVersion: nextTv,
+    });
+    res.json({ message: 'Password updated successfully', token });
   }),
 );

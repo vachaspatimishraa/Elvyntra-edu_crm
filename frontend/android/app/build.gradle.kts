@@ -1,8 +1,22 @@
+import java.io.FileInputStream
+import java.util.Properties
+import org.gradle.api.GradleException
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+val hasReleaseKeystore = keystorePropertiesFile.exists()
+if (hasReleaseKeystore) {
+    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+}
+
+val requireReleaseSigning = (project.findProperty("REQUIRE_RELEASE_SIGNING") as? String)?.toBoolean() == true
+val allowCleartextHttp = (project.findProperty("ALLOW_CLEARTEXT_HTTP") as? String)?.toBoolean() == true
 
 android {
     namespace = "com.elvyntra.elvyntra_educrm"
@@ -15,25 +29,48 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.elvyntra.educrm"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
-        // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
-        // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
-        // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
-        // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                val storePath = keystoreProperties.getProperty("storeFile")
+                    ?: throw GradleException("storeFile missing in android/key.properties")
+                storeFile = rootProject.file(storePath)
+                storePassword = keystoreProperties.getProperty("storePassword")
+                    ?: throw GradleException("storePassword missing in android/key.properties")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                    ?: throw GradleException("keyAlias missing in android/key.properties")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+                    ?: throw GradleException("keyPassword missing in android/key.properties")
+            }
+        }
+    }
+
     buildTypes {
-        release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+        getByName("debug") {
+            manifestPlaceholders["usesCleartextTraffic"] = "true"
+        }
+        getByName("release") {
+            manifestPlaceholders["usesCleartextTraffic"] = if (allowCleartextHttp) "true" else "false"
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            } else {
+                if (requireReleaseSigning) {
+                    throw GradleException(
+                        "android/key.properties is required when -PREQUIRE_RELEASE_SIGNING=true.",
+                    )
+                }
+                logger.warn(
+                    "[WARNING] android/key.properties not found; using debug keystore for release APK. Configure key.properties before customer production distribution.",
+                )
+                signingConfig = signingConfigs.getByName("debug")
+            }
         }
     }
 }

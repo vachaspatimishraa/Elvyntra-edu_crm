@@ -13,7 +13,7 @@ class AttendanceScreen extends ConsumerStatefulWidget {
 
 class _AttendanceScreenState extends ConsumerState<AttendanceScreen> with SingleTickerProviderStateMixin {
   late TabController _tabs;
-  String _date = DateTime.now().toIso8601String().substring(0, 10);
+  late String _date;
   int _month = DateTime.now().month;
   int _year = DateTime.now().year;
 
@@ -29,19 +29,34 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> with Single
   List<Map<String, dynamic>> _summaryRows = [];
   bool _loadingSummary = false;
 
+  List<Map<String, dynamic>> _cohorts = [];
+  List<Map<String, dynamic>> _subjects = [];
+  String? _selectedCohortId;
+  String? _selectedSubjectId;
+  List<Map<String, dynamic>> _stuRoster = [];
+  Map<String, String> _stuStatus = {};
+  List<Map<String, dynamic>> _stuSummaryRows = [];
+  bool _loadingStu = false;
+
   final _searchCtrl = TextEditingController();
   final _reasonCtrl = TextEditingController();
   String? _filterDept;
   String? _filterType;
 
-  String get _today => DateTime.now().toIso8601String().substring(0, 10);
+  static String _formatLocalDate(DateTime dt) =>
+      '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+
+  String get _today => _formatLocalDate(DateTime.now());
   bool get _isBackdated => _date.compareTo(_today) < 0;
   bool get _isAdvance => _date.compareTo(_today) > 0;
 
   @override
   void initState() {
     super.initState();
-    _tabs = TabController(length: 2, vsync: this);
+    _date = _today;
+    final user = ref.read(authProvider).user;
+    final initialTab = (user?.canViewEmployeeAttendance != true && user?.canViewStudentAttendance == true) ? 2 : 0;
+    _tabs = TabController(length: 4, vsync: this, initialIndex: initialTab);
     _loadAll();
   }
 
@@ -54,10 +69,104 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> with Single
   }
 
   Future<void> _loadAll() async {
-    await Future.wait([
-      _loadEmployeeRoster(),
-      _loadMonthlySummary(),
-    ]);
+    final user = ref.read(authProvider).user;
+    final futures = <Future<void>>[];
+    if (user?.canViewEmployeeAttendance == true) {
+      futures.add(_loadEmployeeRoster());
+      futures.add(_loadMonthlySummary());
+    }
+    if (user?.canViewStudentAttendance == true) {
+      futures.add(_loadStudentFiltersAndRoster());
+    }
+    await Future.wait(futures);
+  }
+
+  Future<void> _loadStudentFiltersAndRoster() async {
+    setState(() => _loadingStu = true);
+    final api = ref.read(apiClientProvider);
+    try {
+      final res = await Future.wait([
+        api.get('/academics/cohorts'),
+        api.get('/academics/subjects'),
+      ]);
+      final cohorts = ((res[0]['items'] as List?) ?? []).cast<Map<String, dynamic>>();
+      final subjects = ((res[1]['items'] as List?) ?? []).cast<Map<String, dynamic>>();
+      String? cohortId = _selectedCohortId;
+      if (cohortId == null || !cohorts.any((c) => '${c['id']}' == cohortId)) {
+        cohortId = cohorts.isNotEmpty ? '${cohorts.first['id']}' : null;
+      }
+      if (mounted) {
+        setState(() {
+          _cohorts = cohorts;
+          _subjects = subjects;
+          _selectedCohortId = cohortId;
+        });
+      }
+      await _loadStudentAttendance();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _loadingStu = false);
+        showAppSnack(context, e.toString(), isError: true);
+      }
+    }
+  }
+
+  Future<void> _loadStudentAttendance() async {
+    if (_selectedCohortId == null) {
+      if (mounted) setState(() { _stuRoster = []; _stuSummaryRows = []; _loadingStu = false; });
+      return;
+    }
+    setState(() => _loadingStu = true);
+    final api = ref.read(apiClientProvider);
+    try {
+      final res = await Future.wait([
+        api.get('/attendance/students', query: {
+          'cohortId': _selectedCohortId,
+          'date': _date,
+          if (_selectedSubjectId != null) 'subjectId': _selectedSubjectId,
+        }),
+        api.get('/attendance/students/summary', query: {'cohortId': _selectedCohortId}),
+      ]);
+      final items = ((res[0]['items'] as List?) ?? []).cast<Map<String, dynamic>>();
+      final stMap = <String, String>{};
+      for (final s in items) {
+        stMap['${s['student_id']}'] = s['status']?.toString() ?? 'present';
+      }
+      if (mounted) {
+        setState(() {
+          _stuRoster = items;
+          _stuStatus = stMap;
+          _stuSummaryRows = ((res[1]['items'] as List?) ?? []).cast<Map<String, dynamic>>();
+          _loadingStu = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _loadingStu = false);
+        showAppSnack(context, e.toString(), isError: true);
+      }
+    }
+  }
+
+  Future<void> _saveStudentAttendance() async {
+    if (_selectedCohortId == null || _stuRoster.isEmpty) return;
+    try {
+      await ref.read(apiClientProvider).post('/attendance/students/bulk', data: {
+        'cohortId': _selectedCohortId,
+        'date': _date,
+        'subjectId': _selectedSubjectId,
+        'records': _stuRoster
+            .map((s) => {
+                  'studentId': '${s['student_id']}',
+                  'status': _stuStatus['${s['student_id']}'] ?? 'present',
+                })
+            .toList(),
+      });
+      await _loadStudentAttendance();
+      if (mounted) showAppSnack(context, 'Student attendance saved for $_date');
+    } catch (e) {
+      if (mounted) showAppSnack(context, e.toString(), isError: true);
+    }
   }
 
   Future<void> _loadEmployeeRoster() async {
@@ -137,9 +246,11 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> with Single
       final entered = await showDialog<String>(
         context: context,
         builder: (ctx) => AlertDialog(
+          insetPadding: AppResponsive.dialogInsetPadding(ctx),
           title: Text(_isBackdated ? 'Reason for Previous-Day Attendance' : 'Reason for Advance Attendance'),
-          content: SizedBox(
-            width: 420,
+          content: AppResponsive.alertContent(
+            ctx,
+            maxWidth: 420,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -171,6 +282,7 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> with Single
           ],
         ),
       );
+      promptCtrl.dispose();
       if (entered == null || entered.isEmpty) {
         if (mounted) {
           showAppSnack(context, 'A reason is required for ${_isBackdated ? 'previous-day' : 'advance'} attendance', isError: true);
@@ -226,8 +338,10 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> with Single
       lastDate: DateTime(2030),
     );
     if (picked != null) {
-      setState(() => _date = picked.toIso8601String().substring(0, 10));
-      await _loadEmployeeRoster();
+      setState(() => _date = _formatLocalDate(picked));
+      final user = ref.read(authProvider).user;
+      if (user?.canViewEmployeeAttendance == true) await _loadEmployeeRoster();
+      if (user?.canViewStudentAttendance == true) await _loadStudentAttendance();
     }
   }
 
@@ -241,17 +355,19 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> with Single
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
+        insetPadding: AppResponsive.dialogInsetPadding(ctx),
         title: Text('${emp['employee_name']} — $_date'),
-        content: SizedBox(
-          width: 420,
+        content: AppResponsive.alertContent(
+          ctx,
+          maxWidth: 420,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Row(
+              ResponsiveFormRow(
+                minRowWidth: 320,
                 children: [
-                  Expanded(child: TimePickerField(controller: inCtrl, labelText: 'Check-In (HH:MM)')),
-                  const SizedBox(width: 10),
-                  Expanded(child: TimePickerField(controller: outCtrl, labelText: 'Check-Out (HH:MM)')),
+                  TimePickerField(controller: inCtrl, labelText: 'Check-In (HH:MM)'),
+                  TimePickerField(controller: outCtrl, labelText: 'Check-Out (HH:MM)'),
                 ],
               ),
               const SizedBox(height: 10),
@@ -287,6 +403,10 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> with Single
         ],
       ),
     );
+    inCtrl.dispose();
+    outCtrl.dispose();
+    remCtrl.dispose();
+    adjReasonCtrl.dispose();
   }
 
   Future<void> _quickCheckInOut({required String action, String? employeeId}) async {
@@ -322,7 +442,7 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> with Single
     String? error;
     Map<String, dynamic> employee = empRow;
     List<Map<String, dynamic>> records = [];
-    String filter = 'all'; // all | absent | backdated | advance | late_half | on_leave
+    String filter = 'all';
     bool started = false;
 
     Future<void> fetchHistory(StateSetter setS) async {
@@ -371,128 +491,146 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> with Single
           final backCnt = records.where((r) => r['adjustment_type'] == 'backdated').length;
           final advCnt = records.where((r) => r['adjustment_type'] == 'advance').length;
 
-          return Dialog(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 780, maxHeight: 650),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
-                    child: Row(
-                      children: [
-                        const CircleAvatar(radius: 20, child: Icon(Icons.person_outline)),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text('${employee['employee_name']} (${employee['employee_code']})',
-                                  style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700)),
-                              Text('${employee['designation'] ?? '-'} • ${employee['department'] ?? '-'}'),
-                            ],
-                          ),
+          return ResponsiveDialogShell(
+            maxWidth: 780,
+            maxHeight: 650,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 10, 8),
+                  child: Row(
+                    children: [
+                      const CircleAvatar(radius: 20, child: Icon(Icons.person_outline)),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('${employee['employee_name']} (${employee['employee_code']})',
+                                style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                            Text('${employee['designation'] ?? '-'} • ${employee['department'] ?? '-'}',
+                                style: Theme.of(context).textTheme.bodySmall),
+                          ],
                         ),
-                        IconButton(onPressed: () => Navigator.pop(ctx), icon: const Icon(Icons.close)),
-                      ],
-                    ),
-                  ),
-                  if (!loading && error == null)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
-                      child: Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        children: [
-                          Chip(label: Text('Total: ${records.length}')),
-                          Chip(label: Text('Present: $presentCnt')),
-                          Chip(label: Text('Absent: $absentCnt')),
-                          if (backCnt > 0)
-                            Chip(
-                              backgroundColor: const Color(0xFFFFFBEB),
-                              side: const BorderSide(color: Color(0xFFF59E0B)),
-                              label: Text('Backdated: $backCnt', style: const TextStyle(color: Color(0xFFB45309), fontWeight: FontWeight.w700)),
-                            ),
-                          if (advCnt > 0)
-                            Chip(
-                              backgroundColor: const Color(0xFFEEF2FF),
-                              side: const BorderSide(color: Color(0xFF6366F1)),
-                              label: Text('Advance: $advCnt', style: const TextStyle(color: Color(0xFF4338CA), fontWeight: FontWeight.w700)),
-                            ),
-                        ],
                       ),
-                    ),
+                      IconButton(onPressed: () => Navigator.pop(ctx), icon: const Icon(Icons.close)),
+                    ],
+                  ),
+                ),
+                if (!loading && error == null)
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
                     child: Wrap(
-                      spacing: 6,
+                      spacing: 8,
                       runSpacing: 6,
                       children: [
-                        ChoiceChip(label: const Text('All Dates'), selected: filter == 'all', onSelected: (_) => setS(() => filter = 'all')),
-                        ChoiceChip(label: const Text('Absent'), selected: filter == 'absent', onSelected: (_) => setS(() => filter = 'absent')),
-                        ChoiceChip(label: const Text('Backdated'), selected: filter == 'backdated', onSelected: (_) => setS(() => filter = 'backdated')),
-                        ChoiceChip(label: const Text('Advance'), selected: filter == 'advance', onSelected: (_) => setS(() => filter = 'advance')),
-                        ChoiceChip(label: const Text('Late / Half Day'), selected: filter == 'late_half', onSelected: (_) => setS(() => filter = 'late_half')),
-                        ChoiceChip(label: const Text('On Leave'), selected: filter == 'on_leave', onSelected: (_) => setS(() => filter = 'on_leave')),
+                        Chip(label: Text('Total: ${records.length}')),
+                        Chip(label: Text('Present: $presentCnt')),
+                        Chip(label: Text('Absent: $absentCnt')),
+                        if (backCnt > 0)
+                          Chip(
+                            backgroundColor: Theme.of(context).brightness == Brightness.dark
+                                ? const Color(0xFFF59E0B).withValues(alpha: 0.18)
+                                : const Color(0xFFFFFBEB),
+                            side: const BorderSide(color: Color(0xFFF59E0B)),
+                            label: Text(
+                              'Backdated: $backCnt',
+                              style: TextStyle(
+                                color: Theme.of(context).brightness == Brightness.dark
+                                    ? const Color(0xFFFCD34D)
+                                    : const Color(0xFFB45309),
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        if (advCnt > 0)
+                          Chip(
+                            backgroundColor: Theme.of(context).brightness == Brightness.dark
+                                ? const Color(0xFF6366F1).withValues(alpha: 0.18)
+                                : const Color(0xFFEEF2FF),
+                            side: const BorderSide(color: Color(0xFF6366F1)),
+                            label: Text(
+                              'Advance: $advCnt',
+                              style: TextStyle(
+                                color: Theme.of(context).brightness == Brightness.dark
+                                    ? const Color(0xFFA5B4FC)
+                                    : const Color(0xFF4338CA),
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ),
-                  const Divider(height: 1),
-                  Expanded(
-                    child: loading
-                        ? const Center(child: CircularProgressIndicator())
-                        : error != null
-                            ? Center(child: Padding(padding: const EdgeInsets.all(20), child: Text(error!)))
-                            : filtered.isEmpty
-                                ? const EmptyState(icon: Icons.event_note_outlined, message: 'No attendance records match this filter.')
-                                : ListView.separated(
-                                    padding: const EdgeInsets.all(16),
-                                    itemCount: filtered.length,
-                                    separatorBuilder: (_, _) => const SizedBox(height: 8),
-                                    itemBuilder: (_, i) {
-                                      final r = filtered[i];
-                                      final adjType = '${r['adjustment_type'] ?? 'regular'}';
-                                      final adjReason = r['adjustment_reason']?.toString() ?? '';
-                                      final rem = r['remarks']?.toString() ?? '';
-                                      final isAdj = adjType == 'backdated' || adjType == 'advance';
-                                      return Card(
-                                        color: adjType == 'backdated'
-                                            ? const Color(0xFFFFFBEB)
-                                            : adjType == 'advance'
-                                                ? const Color(0xFFEEF2FF)
-                                                : null,
-                                        shape: isAdj
-                                            ? RoundedRectangleBorder(
-                                                borderRadius: BorderRadius.circular(12),
-                                                side: BorderSide(
-                                                  color: adjType == 'backdated' ? const Color(0xFFF59E0B) : const Color(0xFF6366F1),
-                                                  width: 1.2,
-                                                ),
-                                              )
-                                            : null,
-                                        child: ListTile(
-                                          title: Wrap(
-                                            spacing: 8,
-                                            crossAxisAlignment: WrapCrossAlignment.center,
-                                            children: [
-                                              Text('${r['attendance_date']}', style: const TextStyle(fontWeight: FontWeight.w700)),
-                                              if (isAdj) _adjBadge(adjType),
-                                            ],
-                                          ),
-                                          subtitle: Text(
-                                            'In: ${r['check_in_time'] ?? '-'} • Out: ${r['check_out_time'] ?? '-'}'
-                                            '${rem.isNotEmpty ? '\nRemarks: $rem' : ''}'
-                                            '${adjReason.isNotEmpty ? '\nReason (${adjType == 'backdated' ? 'Backdated' : 'Advance'}): $adjReason' : ''}',
-                                          ),
-                                          isThreeLine: rem.isNotEmpty || adjReason.isNotEmpty,
-                                          trailing: StatusBadge('${r['status']}'),
-                                        ),
-                                      );
-                                    },
-                                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      ChoiceChip(label: const Text('All Dates'), selected: filter == 'all', onSelected: (_) => setS(() => filter = 'all')),
+                      ChoiceChip(label: const Text('Absent'), selected: filter == 'absent', onSelected: (_) => setS(() => filter = 'absent')),
+                      ChoiceChip(label: const Text('Backdated'), selected: filter == 'backdated', onSelected: (_) => setS(() => filter = 'backdated')),
+                      ChoiceChip(label: const Text('Advance'), selected: filter == 'advance', onSelected: (_) => setS(() => filter = 'advance')),
+                      ChoiceChip(label: const Text('Late / Half Day'), selected: filter == 'late_half', onSelected: (_) => setS(() => filter = 'late_half')),
+                      ChoiceChip(label: const Text('On Leave'), selected: filter == 'on_leave', onSelected: (_) => setS(() => filter = 'on_leave')),
+                    ],
                   ),
-                ],
-              ),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: loading
+                      ? const Center(child: CircularProgressIndicator())
+                      : error != null
+                          ? Center(child: Padding(padding: const EdgeInsets.all(20), child: Text(error!)))
+                          : filtered.isEmpty
+                              ? const EmptyState(icon: Icons.event_note_outlined, message: 'No attendance records match this filter.')
+                              : ListView.separated(
+                                  padding: const EdgeInsets.all(14),
+                                  itemCount: filtered.length,
+                                  separatorBuilder: (_, _) => const SizedBox(height: 8),
+                                  itemBuilder: (_, i) {
+                                    final r = filtered[i];
+                                    final adjType = '${r['adjustment_type'] ?? 'regular'}';
+                                    final adjReason = r['adjustment_reason']?.toString() ?? '';
+                                    final rem = r['remarks']?.toString() ?? '';
+                                    final isAdj = adjType == 'backdated' || adjType == 'advance';
+                                    final isDark = Theme.of(context).brightness == Brightness.dark;
+                                    return ResponsiveEntityCard(
+                                      color: adjType == 'backdated'
+                                          ? (isDark ? const Color(0xFFF59E0B).withValues(alpha: 0.14) : const Color(0xFFFFFBEB))
+                                          : adjType == 'advance'
+                                              ? (isDark ? const Color(0xFF6366F1).withValues(alpha: 0.14) : const Color(0xFFEEF2FF))
+                                              : null,
+                                      shape: isAdj
+                                          ? RoundedRectangleBorder(
+                                              borderRadius: BorderRadius.circular(12),
+                                              side: BorderSide(
+                                                color: adjType == 'backdated' ? const Color(0xFFF59E0B) : const Color(0xFF6366F1),
+                                                width: 1.2,
+                                              ),
+                                            )
+                                          : null,
+                                      title: Wrap(
+                                        spacing: 8,
+                                        crossAxisAlignment: WrapCrossAlignment.center,
+                                        children: [
+                                          Text('${r['attendance_date']}', style: const TextStyle(fontWeight: FontWeight.w700)),
+                                          if (isAdj) _adjBadge(adjType),
+                                        ],
+                                      ),
+                                      subtitle: Text(
+                                        'In: ${r['check_in_time'] ?? '-'} • Out: ${r['check_out_time'] ?? '-'}'
+                                        '${rem.isNotEmpty ? '\nRemarks: $rem' : ''}'
+                                        '${adjReason.isNotEmpty ? '\nReason (${adjType == 'backdated' ? 'Backdated' : 'Advance'}): $adjReason' : ''}',
+                                      ),
+                                      trailingWidgets: [StatusBadge('${r['status']}')],
+                                    );
+                                  },
+                                ),
+                ),
+              ],
             ),
           );
         },
@@ -519,8 +657,14 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> with Single
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<String?>(authProvider.select((s) => s.activeOrg?.id), (prev, next) {
+      if (prev != next) _loadAll();
+    });
     final user = ref.watch(authProvider).user;
+    final canViewEmp = user?.canViewEmployeeAttendance == true;
     final canManageEmp = user?.canManageEmployeeAttendance == true;
+    final canViewStu = user?.canViewStudentAttendance == true;
+    final canMarkStu = user?.canMarkStudentAttendance == true;
     final filteredDaily = _filteredRows(_empRoster);
     final filteredSummary = _filteredRows(_summaryRows);
     final departments = _empRoster.map((e) => '${e['department']}').toSet().toList()..sort();
@@ -536,389 +680,562 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> with Single
       return st == 'on_leave' || st == 'holiday';
     }).length;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SectionHeader(
-          title: 'Employee Attendance Register',
-          subtitle: 'Date: $_date • Daily register, backdated/advance adjustments with audit reason & monthly summary',
-          actions: [
-            if (_date != _today)
-              OutlinedButton.icon(
-                onPressed: () async {
-                  setState(() => _date = _today);
-                  await _loadEmployeeRoster();
-                },
-                icon: const Icon(Icons.today, size: 17),
-                label: const Text('Today'),
-              ),
-            OutlinedButton.icon(onPressed: _pickDate, icon: const Icon(Icons.calendar_today, size: 17), label: Text(_date)),
-            OutlinedButton.icon(
-              onPressed: () => _quickCheckInOut(action: 'check_in'),
-              icon: const Icon(Icons.login, size: 17),
-              label: const Text('My Check-In'),
-            ),
-            OutlinedButton.icon(
-              onPressed: () => _quickCheckInOut(action: 'check_out'),
-              icon: const Icon(Icons.logout, size: 17),
-              label: const Text('My Check-Out'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        if (_isBackdated || _isAdvance) ...[
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: _isBackdated ? const Color(0xFFFFFBEB) : const Color(0xFFEEF2FF),
-              border: Border.all(color: _isBackdated ? const Color(0xFFF59E0B) : const Color(0xFF6366F1)),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      _isBackdated ? Icons.history : Icons.upcoming_outlined,
-                      color: _isBackdated ? const Color(0xFFB45309) : const Color(0xFF4338CA),
-                      size: 20,
+    return NestedScrollView(
+      headerSliverBuilder: (_, _) => [
+        SliverToBoxAdapter(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SectionHeader(
+                title: 'Employee Attendance Register',
+                subtitle: 'Date: $_date • Daily register, backdated/advance adjustments with audit reason & monthly summary',
+                actions: [
+                  if (_date != _today)
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        setState(() => _date = _today);
+                        if (canViewEmp) await _loadEmployeeRoster();
+                        if (canViewStu) await _loadStudentAttendance();
+                      },
+                      icon: const Icon(Icons.today, size: 17),
+                      label: const Text('Today'),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _isBackdated
-                            ? 'Previous-Day (Backdated) Attendance Mode — $_date. Provide a reason why you are adding/editing past attendance.'
-                            : 'Future (Advance) Attendance Mode — $_date. Provide a reason why you are adding advance attendance.',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: _isBackdated ? const Color(0xFF92400E) : const Color(0xFF3730A3),
-                        ),
-                      ),
+                  OutlinedButton.icon(onPressed: _pickDate, icon: const Icon(Icons.calendar_today, size: 17), label: Text(_date)),
+                  if (canViewEmp) ...[
+                    OutlinedButton.icon(
+                      onPressed: () => _quickCheckInOut(action: 'check_in'),
+                      icon: const Icon(Icons.login, size: 17),
+                      label: const Text('My Check-In'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => _quickCheckInOut(action: 'check_out'),
+                      icon: const Icon(Icons.logout, size: 17),
+                      label: const Text('My Check-Out'),
                     ),
                   ],
-                ),
-                if (canManageEmp) ...[
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: _reasonCtrl,
-                    decoration: InputDecoration(
-                      isDense: true,
-                      filled: true,
-                      fillColor: Colors.white,
-                      labelText: _isBackdated ? 'Reason for Previous-Day Attendance *' : 'Reason for Advance Attendance *',
-                      hintText: _isBackdated
-                          ? 'e.g. Biometric system offline / Field duty verification'
-                          : 'e.g. Pre-approved holiday / Upcoming official tour',
-                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (_isBackdated || _isAdvance) ...[
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).brightness == Brightness.dark
+                        ? (_isBackdated ? const Color(0xFFF59E0B) : const Color(0xFF6366F1)).withValues(alpha: 0.16)
+                        : (_isBackdated ? const Color(0xFFFFFBEB) : const Color(0xFFEEF2FF)),
+                    border: Border.all(color: _isBackdated ? const Color(0xFFF59E0B) : const Color(0xFF6366F1)),
+                    borderRadius: BorderRadius.circular(10),
                   ),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(height: 12),
-        ],
-        if (!_loadingEmp)
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            children: [
-              SizedBox(width: 175, child: KpiCard(title: 'Total Staff', value: '${_empRoster.length}', icon: Icons.badge_outlined)),
-              SizedBox(width: 175, child: KpiCard(title: 'Present', value: '$presentCount', icon: Icons.check_circle_outline, color: const Color(0xFF15803D))),
-              SizedBox(width: 175, child: KpiCard(title: 'Absent', value: '$absentCount', icon: Icons.cancel_outlined, color: const Color(0xFFB91C1C))),
-              SizedBox(width: 175, child: KpiCard(title: 'Late / Half Day', value: '$lateHalfCount', icon: Icons.schedule_outlined, color: const Color(0xFFB45309))),
-              SizedBox(width: 175, child: KpiCard(title: 'Leave / Holiday', value: '$leaveHolidayCount', icon: Icons.event_busy_outlined, color: const Color(0xFF1D4ED8))),
-            ],
-          ),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 10,
-          runSpacing: 10,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            SizedBox(
-              width: 240,
-              child: TextField(
-                controller: _searchCtrl,
-                onChanged: (_) => setState(() {}),
-                decoration: InputDecoration(
-                  hintText: 'Search employee, code, dept...',
-                  prefixIcon: const Icon(Icons.search),
-                  suffixIcon: _searchCtrl.text.isNotEmpty
-                      ? IconButton(
-                          icon: const Icon(Icons.clear),
-                          onPressed: () {
-                            _searchCtrl.clear();
-                            setState(() {});
-                          },
-                        )
-                      : null,
-                  isDense: true,
-                ),
-              ),
-            ),
-            if (departments.isNotEmpty)
-              SizedBox(
-                width: 180,
-                child: DropdownButtonFormField<String?>(
-                  initialValue: departments.contains(_filterDept) ? _filterDept : null,
-                  isDense: true,
-                  decoration: const InputDecoration(labelText: 'Department'),
-                  items: [
-                    const DropdownMenuItem<String?>(value: null, child: Text('All')),
-                    ...departments.map((d) => DropdownMenuItem<String?>(value: d, child: Text(d))),
-                  ],
-                  onChanged: (v) => setState(() => _filterDept = v),
-                ),
-              ),
-            SizedBox(
-              width: 175,
-              child: DropdownButtonFormField<String?>(
-                initialValue: _filterType,
-                isDense: true,
-                decoration: const InputDecoration(labelText: 'Category'),
-                items: const [
-                  DropdownMenuItem<String?>(value: null, child: Text('All')),
-                  DropdownMenuItem<String?>(value: 'teaching', child: Text('Teaching')),
-                  DropdownMenuItem<String?>(value: 'non_teaching', child: Text('Non-Teaching')),
-                ],
-                onChanged: (v) => setState(() => _filterType = v),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        TabBar(
-          controller: _tabs,
-          isScrollable: true,
-          tabs: const [
-            Tab(text: 'Daily Register'),
-            Tab(text: 'Monthly Summary'),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Expanded(
-          child: TabBarView(
-            controller: _tabs,
-            children: [
-              // Tab 1: Daily Employee Register
-              Column(
-                children: [
-                  if (canManageEmp)
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        OutlinedButton(
-                          onPressed: () => setState(() {
-                            for (final e in filteredDaily) {
-                              _empStatus['${e['employee_id']}'] = 'present';
-                            }
-                          }),
-                          child: const Text('Mark All Present'),
-                        ),
-                        const SizedBox(width: 8),
-                        OutlinedButton(
-                          onPressed: () => setState(() {
-                            for (final e in filteredDaily) {
-                              _empStatus['${e['employee_id']}'] = 'holiday';
-                            }
-                          }),
-                          child: const Text('Mark Holiday'),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton.icon(
-                          onPressed: _saveEmployeeAttendance,
-                          icon: const Icon(Icons.save),
-                          label: const Text('Save Attendance'),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            _isBackdated ? Icons.history : Icons.upcoming_outlined,
+                            color: Theme.of(context).brightness == Brightness.dark
+                                ? (_isBackdated ? const Color(0xFFFCD34D) : const Color(0xFFA5B4FC))
+                                : (_isBackdated ? const Color(0xFFB45309) : const Color(0xFF4338CA)),
+                            size: 20,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _isBackdated
+                                  ? 'Previous-Day (Backdated) Attendance Mode — $_date. Provide a reason why you are adding/editing past attendance.'
+                                  : 'Future (Advance) Attendance Mode — $_date. Provide a reason why you are adding advance attendance.',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w700,
+                                color: Theme.of(context).brightness == Brightness.dark
+                                    ? (_isBackdated ? const Color(0xFFFDE68A) : const Color(0xFFC7D2FE))
+                                    : (_isBackdated ? const Color(0xFF92400E) : const Color(0xFF3730A3)),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (canManageEmp) ...[
+                        const SizedBox(height: 8),
+                        TextField(
+                          controller: _reasonCtrl,
+                          decoration: InputDecoration(
+                            isDense: true,
+                            filled: true,
+                            fillColor: Colors.white,
+                            labelText: _isBackdated ? 'Reason for Previous-Day Attendance *' : 'Reason for Advance Attendance *',
+                            hintText: _isBackdated
+                                ? 'e.g. Biometric system offline / Field duty verification'
+                                : 'e.g. Pre-approved holiday / Upcoming official tour',
+                          ),
                         ),
                       ],
-                    ),
-                  if (canManageEmp) const SizedBox(height: 10),
-                  Expanded(
-                    child: _loadingEmp
-                        ? const Center(child: CircularProgressIndicator())
-                        : filteredDaily.isEmpty
-                            ? const EmptyState(icon: Icons.badge_outlined, message: 'No employees found.')
-                            : ListView.separated(
-                                itemCount: filteredDaily.length,
-                                separatorBuilder: (_, _) => const SizedBox(height: 8),
-                                itemBuilder: (_, i) {
-                                  final e = filteredDaily[i];
-                                  final id = '${e['employee_id']}';
-                                  final cur = _empStatus[id] ?? 'present';
-                                  final checkIn = _empCheckIn[id] ?? '';
-                                  final checkOut = _empCheckOut[id] ?? '';
-                                  final rem = _empRemarks[id] ?? '';
-                                  final adjType = _empAdjType[id] ?? 'regular';
-                                  final adjReason = _empAdjReason[id] ?? '';
-                                  final isAdjusted = adjType == 'backdated' || adjType == 'advance';
-
-                                  return Card(
-                                    color: adjType == 'backdated'
-                                        ? const Color(0xFFFFFBEB)
-                                        : adjType == 'advance'
-                                            ? const Color(0xFFEEF2FF)
-                                            : null,
-                                    shape: isAdjusted
-                                        ? RoundedRectangleBorder(
-                                            borderRadius: BorderRadius.circular(12),
-                                            side: BorderSide(
-                                              color: adjType == 'backdated' ? const Color(0xFFF59E0B) : const Color(0xFF6366F1),
-                                              width: 1.3,
-                                            ),
-                                          )
-                                        : null,
-                                    child: ListTile(
-                                      onTap: () => _openEmployeeHistory(e),
-                                      title: Wrap(
-                                        spacing: 8,
-                                        crossAxisAlignment: WrapCrossAlignment.center,
-                                        children: [
-                                          Text('${e['employee_name']} (${e['employee_code']})'),
-                                          if (isAdjusted) _adjBadge(adjType),
-                                        ],
-                                      ),
-                                      subtitle: Text(
-                                        '${e['designation']} • ${e['department']}\n'
-                                        'In: ${checkIn.isEmpty ? '-' : checkIn} • Out: ${checkOut.isEmpty ? '-' : checkOut}'
-                                        '${rem.isNotEmpty ? ' • $rem' : ''}'
-                                        '${adjReason.isNotEmpty ? '\nReason: $adjReason' : ''}',
-                                      ),
-                                      isThreeLine: true,
-                                      trailing: canManageEmp
-                                          ? Wrap(
-                                              spacing: 6,
-                                              crossAxisAlignment: WrapCrossAlignment.center,
-                                              children: [
-                                                IconButton(
-                                                  tooltip: 'Edit In/Out Time & Reason',
-                                                  icon: const Icon(Icons.access_time, size: 19),
-                                                  onPressed: () => _editTimingAndRemarks(e),
-                                                ),
-                                                if (checkIn.isEmpty)
-                                                  OutlinedButton(
-                                                    onPressed: () => _quickCheckInOut(action: 'check_in', employeeId: id),
-                                                    child: const Text('In'),
-                                                  )
-                                                else if (checkOut.isEmpty)
-                                                  OutlinedButton(
-                                                    onPressed: () => _quickCheckInOut(action: 'check_out', employeeId: id),
-                                                    child: const Text('Out'),
-                                                  ),
-                                                SegmentedButton<String>(
-                                                  segments: const [
-                                                    ButtonSegment(value: 'present', label: Text('P')),
-                                                    ButtonSegment(value: 'absent', label: Text('A')),
-                                                    ButtonSegment(value: 'late', label: Text('L')),
-                                                    ButtonSegment(value: 'half_day', label: Text('HD')),
-                                                    ButtonSegment(value: 'on_leave', label: Text('LV')),
-                                                    ButtonSegment(value: 'holiday', label: Text('H')),
-                                                  ],
-                                                  selected: {cur},
-                                                  onSelectionChanged: (v) => setState(() => _empStatus[id] = v.first),
-                                                ),
-                                              ],
-                                            )
-                                          : StatusBadge(cur),
-                                    ),
-                                  );
-                                },
-                              ),
+                    ],
                   ),
-                ],
-              ),
-              // Tab 2: Monthly Summary
-              Column(
-                children: [
-                  Row(
+                ),
+                const SizedBox(height: 12),
+              ],
+              if (!_loadingEmp)
+                ResponsiveKpiGrid(
+                  minTileWidth: 165,
+                  maxColumns: 5,
+                  children: [
+                    KpiCard(title: 'Total Staff', value: '${_empRoster.length}', icon: Icons.badge_outlined),
+                    KpiCard(title: 'Present', value: '$presentCount', icon: Icons.check_circle_outline, color: const Color(0xFF15803D)),
+                    KpiCard(title: 'Absent', value: '$absentCount', icon: Icons.cancel_outlined, color: const Color(0xFFB91C1C)),
+                    KpiCard(title: 'Late / Half Day', value: '$lateHalfCount', icon: Icons.schedule_outlined, color: const Color(0xFFB45309)),
+                    KpiCard(title: 'Leave / Holiday', value: '$leaveHolidayCount', icon: Icons.event_busy_outlined, color: const Color(0xFF1D4ED8)),
+                  ],
+                ),
+              const SizedBox(height: 12),
+              LayoutBuilder(
+                builder: (_, constraints) {
+                  final w = constraints.maxWidth;
+                  return Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       SizedBox(
-                        width: 130,
-                        child: DropdownButtonFormField<int>(
-                          initialValue: _month,
-                          isDense: true,
-                          decoration: const InputDecoration(labelText: 'Month'),
-                          items: List.generate(12, (idx) => DropdownMenuItem(value: idx + 1, child: Text('Month ${idx + 1}'))),
-                          onChanged: (v) async {
-                            if (v == null) return;
-                            setState(() => _month = v);
-                            await _loadMonthlySummary();
-                          },
+                        width: AppResponsive.filterFieldWidth(w, preferred: 250, isSearch: true),
+                        child: TextField(
+                          controller: _searchCtrl,
+                          onChanged: (_) => setState(() {}),
+                          decoration: InputDecoration(
+                            hintText: 'Search employee, code, dept...',
+                            prefixIcon: const Icon(Icons.search),
+                            suffixIcon: _searchCtrl.text.isNotEmpty
+                                ? IconButton(
+                                    icon: const Icon(Icons.clear),
+                                    onPressed: () {
+                                      _searchCtrl.clear();
+                                      setState(() {});
+                                    },
+                                  )
+                                : null,
+                            isDense: true,
+                          ),
                         ),
                       ),
-                      const SizedBox(width: 10),
+                      if (departments.isNotEmpty)
+                        SizedBox(
+                          width: AppResponsive.filterFieldWidth(w, preferred: 185),
+                          child: DropdownButtonFormField<String?>(
+                            initialValue: departments.contains(_filterDept) ? _filterDept : null,
+                            isExpanded: true,
+                            isDense: true,
+                            decoration: const InputDecoration(labelText: 'Department'),
+                            items: [
+                              const DropdownMenuItem<String?>(value: null, child: Text('All')),
+                              ...departments.map((d) => DropdownMenuItem<String?>(
+                                    value: d,
+                                    child: Text(d, overflow: TextOverflow.ellipsis),
+                                  )),
+                            ],
+                            onChanged: (v) => setState(() => _filterDept = v),
+                          ),
+                        ),
                       SizedBox(
-                        width: 120,
-                        child: DropdownButtonFormField<int>(
-                          initialValue: _year,
+                        width: AppResponsive.filterFieldWidth(w, preferred: 180),
+                        child: DropdownButtonFormField<String?>(
+                          initialValue: _filterType,
+                          isExpanded: true,
                           isDense: true,
-                          decoration: const InputDecoration(labelText: 'Year'),
-                          items: [2025, 2026, 2027, 2028].map((y) => DropdownMenuItem(value: y, child: Text('$y'))).toList(),
-                          onChanged: (v) async {
-                            if (v == null) return;
-                            setState(() => _year = v);
-                            await _loadMonthlySummary();
-                          },
+                          decoration: const InputDecoration(labelText: 'Category'),
+                          items: const [
+                            DropdownMenuItem<String?>(value: null, child: Text('All')),
+                            DropdownMenuItem<String?>(value: 'teaching', child: Text('Teaching')),
+                            DropdownMenuItem<String?>(value: 'non_teaching', child: Text('Non-Teaching')),
+                          ],
+                          onChanged: (v) => setState(() => _filterType = v),
                         ),
                       ),
                     ],
-                  ),
-                  const SizedBox(height: 10),
-                  Expanded(
-                    child: _loadingSummary
-                        ? const Center(child: CircularProgressIndicator())
-                        : filteredSummary.isEmpty
-                            ? const EmptyState(icon: Icons.bar_chart_outlined, message: 'No employee attendance records for this month.')
-                            : ListView.separated(
-                                itemCount: filteredSummary.length,
-                                separatorBuilder: (_, _) => const SizedBox(height: 8),
-                                itemBuilder: (_, i) {
-                                  final r = filteredSummary[i];
-                                  final backDays = (r['backdated_days'] as num?)?.toInt() ?? 0;
-                                  final advDays = (r['advance_days'] as num?)?.toInt() ?? 0;
-                                  return Card(
-                                    child: ListTile(
-                                      onTap: () => _openEmployeeHistory(r),
-                                      title: Text('${r['employee_name']} (${r['employee_code']})'),
-                                      subtitle: Text(
-                                        '${r['department']} • Marked: ${r['total_marked']} | '
-                                        'P: ${r['present_days']} • L: ${r['late_days']} • HD: ${r['half_days']} • '
-                                        'A: ${r['absent_days']} • LV: ${r['leave_days']} • H: ${r['holiday_days']}',
-                                      ),
-                                      trailing: Wrap(
-                                        spacing: 6,
-                                        crossAxisAlignment: WrapCrossAlignment.center,
-                                        children: [
-                                          if (backDays > 0)
-                                            Chip(
-                                              backgroundColor: const Color(0xFFFFFBEB),
-                                              side: const BorderSide(color: Color(0xFFF59E0B)),
-                                              label: Text('Backdated: $backDays',
-                                                  style: const TextStyle(color: Color(0xFFB45309), fontSize: 11, fontWeight: FontWeight.w700)),
-                                            ),
-                                          if (advDays > 0)
-                                            Chip(
-                                              backgroundColor: const Color(0xFFEEF2FF),
-                                              side: const BorderSide(color: Color(0xFF6366F1)),
-                                              label: Text('Advance: $advDays',
-                                                  style: const TextStyle(color: Color(0xFF4338CA), fontSize: 11, fontWeight: FontWeight.w700)),
-                                            ),
-                                          Chip(
-                                            label: Text('${r['attendance_percentage']}%', style: const TextStyle(fontWeight: FontWeight.w700)),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  );
-                                },
-                              ),
-                  ),
+                  );
+                },
+              ),
+              const SizedBox(height: 8),
+              TabBar(
+                controller: _tabs,
+                isScrollable: true,
+                tabAlignment: TabAlignment.start,
+                tabs: const [
+                  Tab(text: 'Employee Daily'),
+                  Tab(text: 'Employee Summary'),
+                  Tab(text: 'Student Roll Call'),
+                  Tab(text: 'Student Summary'),
                 ],
               ),
+              const SizedBox(height: 12),
             ],
           ),
         ),
       ],
+      body: TabBarView(
+        controller: _tabs,
+        children: [
+          // Tab 1: Daily Employee Register
+          !canViewEmp
+              ? const EmptyState(icon: Icons.lock_outline, message: 'Employee attendance requires attendance.employees.view permission.')
+              : ListView(
+            children: [
+              if (canManageEmp) ...[
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.end,
+                    children: [
+                      OutlinedButton(
+                        onPressed: () => setState(() {
+                          for (final e in filteredDaily) {
+                            _empStatus['${e['employee_id']}'] = 'present';
+                          }
+                        }),
+                        child: const Text('Mark All Present'),
+                      ),
+                      OutlinedButton(
+                        onPressed: () => setState(() {
+                          for (final e in filteredDaily) {
+                            _empStatus['${e['employee_id']}'] = 'holiday';
+                          }
+                        }),
+                        child: const Text('Mark Holiday'),
+                      ),
+                      FilledButton.icon(
+                        onPressed: _saveEmployeeAttendance,
+                        icon: const Icon(Icons.save),
+                        label: const Text('Save Attendance'),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+              if (_loadingEmp)
+                const Padding(padding: EdgeInsets.all(36), child: Center(child: CircularProgressIndicator()))
+              else if (filteredDaily.isEmpty)
+                const EmptyState(icon: Icons.badge_outlined, message: 'No employees found.')
+              else
+                ...filteredDaily.map((e) {
+                  final id = '${e['employee_id']}';
+                  final cur = _empStatus[id] ?? 'present';
+                  final checkIn = _empCheckIn[id] ?? '';
+                  final checkOut = _empCheckOut[id] ?? '';
+                  final rem = _empRemarks[id] ?? '';
+                  final adjType = _empAdjType[id] ?? 'regular';
+                  final adjReason = _empAdjReason[id] ?? '';
+                  final isAdjusted = adjType == 'backdated' || adjType == 'advance';
+
+                  final isDark = Theme.of(context).brightness == Brightness.dark;
+                  return ResponsiveEntityCard(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    color: adjType == 'backdated'
+                        ? (isDark ? const Color(0xFFF59E0B).withValues(alpha: 0.14) : const Color(0xFFFFFBEB))
+                        : adjType == 'advance'
+                            ? (isDark ? const Color(0xFF6366F1).withValues(alpha: 0.14) : const Color(0xFFEEF2FF))
+                            : null,
+                    shape: isAdjusted
+                        ? RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            side: BorderSide(
+                              color: adjType == 'backdated' ? const Color(0xFFF59E0B) : const Color(0xFF6366F1),
+                              width: 1.3,
+                            ),
+                          )
+                        : null,
+                    onTap: () => _openEmployeeHistory(e),
+                    title: Wrap(
+                      spacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text('${e['employee_name']} (${e['employee_code']})'),
+                        if (isAdjusted) _adjBadge(adjType),
+                      ],
+                    ),
+                    subtitle: Text(
+                      '${e['designation']} • ${e['department']}\n'
+                      'In: ${checkIn.isEmpty ? '-' : checkIn} • Out: ${checkOut.isEmpty ? '-' : checkOut}'
+                      '${rem.isNotEmpty ? ' • $rem' : ''}'
+                      '${adjReason.isNotEmpty ? '\nReason: $adjReason' : ''}',
+                    ),
+                    trailingWidgets: canManageEmp
+                        ? [
+                            IconButton(
+                              tooltip: 'Edit In/Out Time & Reason',
+                              icon: const Icon(Icons.access_time, size: 19),
+                              onPressed: () => _editTimingAndRemarks(e),
+                            ),
+                            if (checkIn.isEmpty)
+                              OutlinedButton(
+                                onPressed: () => _quickCheckInOut(action: 'check_in', employeeId: id),
+                                child: const Text('In'),
+                              )
+                            else if (checkOut.isEmpty)
+                              OutlinedButton(
+                                onPressed: () => _quickCheckInOut(action: 'check_out', employeeId: id),
+                                child: const Text('Out'),
+                              ),
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: SegmentedButton<String>(
+                                showSelectedIcon: false,
+                                style: const ButtonStyle(
+                                  visualDensity: VisualDensity.compact,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                segments: const [
+                                  ButtonSegment(value: 'present', label: Text('P')),
+                                  ButtonSegment(value: 'absent', label: Text('A')),
+                                  ButtonSegment(value: 'late', label: Text('L')),
+                                  ButtonSegment(value: 'half_day', label: Text('HD')),
+                                  ButtonSegment(value: 'on_leave', label: Text('LV')),
+                                  ButtonSegment(value: 'holiday', label: Text('H')),
+                                ],
+                                selected: {cur},
+                                onSelectionChanged: (v) => setState(() => _empStatus[id] = v.first),
+                              ),
+                            ),
+                          ]
+                        : [StatusBadge(cur)],
+                  );
+                }),
+            ],
+          ),
+          // Tab 2: Monthly Summary
+          !canViewEmp
+              ? const EmptyState(icon: Icons.lock_outline, message: 'Employee summary requires attendance.employees.view permission.')
+              : ListView(
+            children: [
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                children: [
+                  SizedBox(
+                    width: 140,
+                    child: DropdownButtonFormField<int>(
+                      initialValue: _month,
+                      isExpanded: true,
+                      isDense: true,
+                      decoration: const InputDecoration(labelText: 'Month'),
+                      items: List.generate(12, (idx) => DropdownMenuItem(value: idx + 1, child: Text('Month ${idx + 1}'))),
+                      onChanged: (v) async {
+                        if (v == null) return;
+                        setState(() => _month = v);
+                        await _loadMonthlySummary();
+                      },
+                    ),
+                  ),
+                  SizedBox(
+                    width: 120,
+                    child: DropdownButtonFormField<int>(
+                      initialValue: _year,
+                      isExpanded: true,
+                      isDense: true,
+                      decoration: const InputDecoration(labelText: 'Year'),
+                      items: [2025, 2026, 2027, 2028].map((y) => DropdownMenuItem(value: y, child: Text('$y'))).toList(),
+                      onChanged: (v) async {
+                        if (v == null) return;
+                        setState(() => _year = v);
+                        await _loadMonthlySummary();
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              if (_loadingSummary)
+                const Padding(padding: EdgeInsets.all(36), child: Center(child: CircularProgressIndicator()))
+              else if (filteredSummary.isEmpty)
+                const EmptyState(icon: Icons.bar_chart_outlined, message: 'No employee attendance records for this month.')
+              else
+                ...filteredSummary.map((r) {
+                  final backDays = (r['backdated_days'] as num?)?.toInt() ?? 0;
+                  final advDays = (r['advance_days'] as num?)?.toInt() ?? 0;
+                  return ResponsiveEntityCard(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    onTap: () => _openEmployeeHistory(r),
+                    title: Text('${r['employee_name']} (${r['employee_code']})'),
+                    subtitle: Text(
+                      '${r['department']} • Marked: ${r['total_marked']} | '
+                      'P: ${r['present_days']} • L: ${r['late_days']} • HD: ${r['half_days']} • '
+                      'A: ${r['absent_days']} • LV: ${r['leave_days']} • H: ${r['holiday_days']}',
+                    ),
+                    trailingWidgets: [
+                      if (backDays > 0)
+                        Chip(
+                          backgroundColor: Theme.of(context).brightness == Brightness.dark
+                              ? const Color(0xFFF59E0B).withValues(alpha: 0.18)
+                              : const Color(0xFFFFFBEB),
+                          side: const BorderSide(color: Color(0xFFF59E0B)),
+                          label: Text('Backdated: $backDays',
+                              style: TextStyle(
+                                color: Theme.of(context).brightness == Brightness.dark
+                                    ? const Color(0xFFFCD34D)
+                                    : const Color(0xFFB45309),
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                              )),
+                        ),
+                      if (advDays > 0)
+                        Chip(
+                          backgroundColor: Theme.of(context).brightness == Brightness.dark
+                              ? const Color(0xFF6366F1).withValues(alpha: 0.18)
+                              : const Color(0xFFEEF2FF),
+                          side: const BorderSide(color: Color(0xFF6366F1)),
+                          label: Text('Advance: $advDays',
+                              style: TextStyle(
+                                color: Theme.of(context).brightness == Brightness.dark
+                                    ? const Color(0xFFA5B4FC)
+                                    : const Color(0xFF4338CA),
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                              )),
+                        ),
+                      Chip(
+                        label: Text('${r['attendance_percentage']}%', style: const TextStyle(fontWeight: FontWeight.w700)),
+                      ),
+                    ],
+                  );
+                }),
+            ],
+          ),
+          // Tab 3: Student Roll Call
+          !canViewStu
+              ? const EmptyState(icon: Icons.lock_outline, message: 'Student attendance requires attendance.students.view permission.')
+              : ListView(
+                  children: [
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        SizedBox(
+                          width: 240,
+                          child: DropdownButtonFormField<String?>(
+                            initialValue: _selectedCohortId,
+                            isExpanded: true,
+                            isDense: true,
+                            decoration: const InputDecoration(labelText: 'Class / Cohort'),
+                            items: _cohorts
+                                .map((c) => DropdownMenuItem<String?>(
+                                      value: '${c['id']}',
+                                      child: Text('${c['program_name'] ?? ''} — ${c['name']}', overflow: TextOverflow.ellipsis),
+                                    ))
+                                .toList(),
+                            onChanged: (v) async {
+                              setState(() {
+                                _selectedCohortId = v;
+                                _selectedSubjectId = null;
+                              });
+                              await _loadStudentAttendance();
+                            },
+                          ),
+                        ),
+                        SizedBox(
+                          width: 220,
+                          child: DropdownButtonFormField<String?>(
+                            initialValue: _selectedSubjectId,
+                            isExpanded: true,
+                            isDense: true,
+                            decoration: const InputDecoration(labelText: 'Subject (optional)'),
+                            items: [
+                              const DropdownMenuItem<String?>(value: null, child: Text('Daily General Roll Call')),
+                              ..._subjects
+                                  .where((s) => _selectedCohortId == null || s['cohort_id'] == null || '${s['cohort_id']}' == _selectedCohortId)
+                                  .map((s) => DropdownMenuItem<String?>(
+                                        value: '${s['id']}',
+                                        child: Text('${s['name']} (${s['code']})', overflow: TextOverflow.ellipsis),
+                                      )),
+                            ],
+                            onChanged: (v) async {
+                              setState(() => _selectedSubjectId = v);
+                              await _loadStudentAttendance();
+                            },
+                          ),
+                        ),
+                        if (canMarkStu && _stuRoster.isNotEmpty) ...[
+                          OutlinedButton(
+                            onPressed: () => setState(() {
+                              for (final s in _stuRoster) {
+                                _stuStatus['${s['student_id']}'] = 'present';
+                              }
+                            }),
+                            child: const Text('Mark All Present'),
+                          ),
+                          FilledButton.icon(
+                            onPressed: _saveStudentAttendance,
+                            icon: const Icon(Icons.save),
+                            label: const Text('Save Student Attendance'),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    if (_loadingStu)
+                      const Padding(padding: EdgeInsets.all(36), child: Center(child: CircularProgressIndicator()))
+                    else if (_stuRoster.isEmpty)
+                      const EmptyState(icon: Icons.school_outlined, message: 'No active students found in selected cohort.')
+                    else
+                      ..._stuRoster.map((s) {
+                        final id = '${s['student_id']}';
+                        final cur = _stuStatus[id] ?? 'present';
+                        return ResponsiveEntityCard(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          title: Text('${s['student_name']} (${s['admission_no']})'),
+                          subtitle: Text('Roll No: ${s['roll_no'] ?? '-'} • Date: $_date'),
+                          trailingWidgets: canMarkStu
+                              ? [
+                                  SingleChildScrollView(
+                                    scrollDirection: Axis.horizontal,
+                                    child: SegmentedButton<String>(
+                                      showSelectedIcon: false,
+                                      style: const ButtonStyle(
+                                        visualDensity: VisualDensity.compact,
+                                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      segments: const [
+                                        ButtonSegment(value: 'present', label: Text('P')),
+                                        ButtonSegment(value: 'absent', label: Text('A')),
+                                        ButtonSegment(value: 'late', label: Text('L')),
+                                        ButtonSegment(value: 'half_day', label: Text('HD')),
+                                        ButtonSegment(value: 'excused', label: Text('E')),
+                                      ],
+                                      selected: {cur},
+                                      onSelectionChanged: (v) => setState(() => _stuStatus[id] = v.first),
+                                    ),
+                                  ),
+                                ]
+                              : [StatusBadge(cur)],
+                        );
+                      }),
+                  ],
+                ),
+          // Tab 4: Student Attendance Summary
+          !canViewStu
+              ? const EmptyState(icon: Icons.lock_outline, message: 'Student summary requires attendance.students.view permission.')
+              : _loadingStu
+                  ? const Center(child: CircularProgressIndicator())
+                  : _stuSummaryRows.isEmpty
+                      ? const EmptyState(icon: Icons.bar_chart_outlined, message: 'No student attendance summary available.')
+                      : ListView.separated(
+                          itemCount: _stuSummaryRows.length,
+                          separatorBuilder: (_, _) => const SizedBox(height: 8),
+                          itemBuilder: (_, i) {
+                            final r = _stuSummaryRows[i];
+                            return ResponsiveEntityCard(
+                              title: Text('${r['student_name']} (${r['admission_no']})'),
+                              subtitle: Text(
+                                'Sessions: ${r['total_sessions']} • Present: ${r['present_sessions']} • Absent: ${r['absent_sessions']}',
+                              ),
+                              trailingWidgets: [
+                                Chip(label: Text('${r['attendance_percentage']}%', style: const TextStyle(fontWeight: FontWeight.w700))),
+                              ],
+                            );
+                          },
+                        ),
+        ],
+      ),
     );
   }
 }

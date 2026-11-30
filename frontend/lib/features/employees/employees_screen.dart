@@ -16,6 +16,9 @@ class EmployeesScreen extends ConsumerStatefulWidget {
 class _EmployeesScreenState extends ConsumerState<EmployeesScreen> {
   bool _loading = true;
   List<Map<String, dynamic>> _employees = [];
+  int _page = 1;
+  int _total = 0;
+  int _totalPages = 1;
   final _searchCtrl = TextEditingController();
   String? _filterDept;
   String? _filterType;
@@ -33,16 +36,26 @@ class _EmployeesScreenState extends ConsumerState<EmployeesScreen> {
     super.dispose();
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
+  Future<void> _load({int? page}) async {
+    final nextPage = page ?? _page;
+    setState(() {
+      _page = nextPage;
+      _loading = true;
+    });
     try {
-      final res = await ref.read(apiClientProvider).get(
-            '/employees',
-            query: _searchCtrl.text.trim().isNotEmpty ? {'search': _searchCtrl.text.trim()} : null,
-          );
+      final query = <String, dynamic>{
+        'page': nextPage,
+        'limit': 100,
+        if (_searchCtrl.text.trim().isNotEmpty) 'search': _searchCtrl.text.trim(),
+        if (_filterDept != null) 'department': _filterDept,
+        if (_filterType != null) 'employeeType': _filterType,
+      };
+      final res = await ref.read(apiClientProvider).get('/employees', query: query);
       if (mounted) {
         setState(() {
           _employees = ((res['items'] as List?) ?? []).cast<Map<String, dynamic>>();
+          _total = (res['total'] as int?) ?? _employees.length;
+          _totalPages = (res['totalPages'] as int?) ?? 1;
           _loading = false;
         });
       }
@@ -110,170 +123,143 @@ class _EmployeesScreenState extends ConsumerState<EmployeesScreen> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setS) => AlertDialog(
+          insetPadding: AppResponsive.dialogInsetPadding(ctx),
           title: Text(isEdit ? 'Edit Employee — ${existing['employee_code']}' : 'Add Employee / Staff'),
-          content: SizedBox(
-            width: 580,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Personal & Contact Details', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(child: TextField(controller: first, decoration: const InputDecoration(labelText: 'First Name *'))),
-                      const SizedBox(width: 10),
-                      Expanded(child: TextField(controller: last, decoration: const InputDecoration(labelText: 'Last Name *'))),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: TextField(
-                          controller: code,
-                          decoration: const InputDecoration(labelText: 'Employee Code', hintText: 'Auto if empty'),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(child: TextField(controller: phone, decoration: const InputDecoration(labelText: 'Phone *'))),
-                      const SizedBox(width: 10),
-                      Expanded(child: TextField(controller: email, decoration: const InputDecoration(labelText: 'Email'))),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: DatePickerField(
-                          controller: dob,
-                          labelText: 'Date of Birth',
-                          firstDate: DateTime(1945),
-                          lastDate: DateTime.now(),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: DropdownButtonFormField<String>(
-                          initialValue: gender,
-                          decoration: const InputDecoration(labelText: 'Gender'),
-                          items: const [
-                            DropdownMenuItem(value: 'Male', child: Text('Male')),
-                            DropdownMenuItem(value: 'Female', child: Text('Female')),
-                            DropdownMenuItem(value: 'Other', child: Text('Other')),
-                          ],
-                          onChanged: (v) => setS(() => gender = v ?? gender),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(controller: address, maxLines: 2, decoration: const InputDecoration(labelText: 'Address')),
-                  const SizedBox(height: 14),
-                  Text('Role, Department & Qualification', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(child: TextField(controller: dept, decoration: const InputDecoration(labelText: 'Department *'))),
-                      const SizedBox(width: 10),
-                      Expanded(child: TextField(controller: desig, decoration: const InputDecoration(labelText: 'Designation *'))),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: DropdownButtonFormField<String>(
-                          initialValue: empType,
-                          decoration: const InputDecoration(labelText: 'Staff Category'),
-                          items: const [
-                            DropdownMenuItem(value: 'teaching', child: Text('Teaching / Faculty')),
-                            DropdownMenuItem(value: 'non_teaching', child: Text('Non-Teaching / Admin')),
-                          ],
-                          onChanged: (v) => setS(() => empType = v ?? empType),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: DatePickerField(
-                          controller: joiningDate,
-                          labelText: 'Joining Date *',
-                          allowClear: false,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: DropdownButtonFormField<String>(
-                          initialValue: empStatus,
-                          decoration: const InputDecoration(labelText: 'Status'),
-                          items: const [
-                            DropdownMenuItem(value: 'active', child: Text('Active')),
-                            DropdownMenuItem(value: 'on_leave', child: Text('On Leave')),
-                            DropdownMenuItem(value: 'resigned', child: Text('Resigned')),
-                            DropdownMenuItem(value: 'terminated', child: Text('Terminated')),
-                          ],
-                          onChanged: (v) => setS(() => empStatus = v ?? empStatus),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(child: TextField(controller: qualification, decoration: const InputDecoration(labelText: 'Qualification (e.g. M.Tech, B.Ed)'))),
-                      const SizedBox(width: 10),
-                      Expanded(child: TextField(controller: specialization, decoration: const InputDecoration(labelText: 'Specialization / Subject'))),
-                    ],
-                  ),
-                  const SizedBox(height: 14),
-                  Text('Bank, Tax & Salary Structure', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(child: TextField(controller: bankName, decoration: const InputDecoration(labelText: 'Bank Name'))),
-                      const SizedBox(width: 10),
-                      Expanded(child: TextField(controller: accountNo, decoration: const InputDecoration(labelText: 'Account No. (Masked)'))),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(child: TextField(controller: ifsc, decoration: const InputDecoration(labelText: 'IFSC / Routing Code'))),
-                      const SizedBox(width: 10),
-                      Expanded(child: TextField(controller: taxId, decoration: const InputDecoration(labelText: 'PAN / Tax ID'))),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: basic,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(labelText: 'Basic Salary (INR)'),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: TextField(
-                          controller: hra,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(labelText: 'HRA (INR)'),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: TextField(
-                          controller: allowances,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(labelText: 'Allowances (INR)'),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+          content: AppResponsive.alertContent(
+            ctx,
+            maxWidth: 580,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Personal & Contact Details', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                const SizedBox(height: 8),
+                ResponsiveFormRow(
+                  children: [
+                    TextField(controller: first, decoration: const InputDecoration(labelText: 'First Name *')),
+                    TextField(controller: last, decoration: const InputDecoration(labelText: 'Last Name *')),
+                    TextField(
+                      controller: code,
+                      decoration: const InputDecoration(labelText: 'Employee Code', hintText: 'Auto if empty'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                ResponsiveFormRow(
+                  children: [
+                    TextField(controller: phone, decoration: const InputDecoration(labelText: 'Phone *')),
+                    TextField(controller: email, decoration: const InputDecoration(labelText: 'Email')),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                ResponsiveFormRow(
+                  children: [
+                    DatePickerField(
+                      controller: dob,
+                      labelText: 'Date of Birth',
+                      firstDate: DateTime(1945),
+                      lastDate: DateTime.now(),
+                    ),
+                    DropdownButtonFormField<String>(
+                      initialValue: gender,
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: 'Gender'),
+                      items: const [
+                        DropdownMenuItem(value: 'Male', child: Text('Male')),
+                        DropdownMenuItem(value: 'Female', child: Text('Female')),
+                        DropdownMenuItem(value: 'Other', child: Text('Other')),
+                      ],
+                      onChanged: (v) => setS(() => gender = v ?? gender),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(controller: address, maxLines: 2, decoration: const InputDecoration(labelText: 'Address')),
+                const SizedBox(height: 14),
+                Text('Role, Department & Qualification', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                const SizedBox(height: 8),
+                ResponsiveFormRow(
+                  children: [
+                    TextField(controller: dept, decoration: const InputDecoration(labelText: 'Department *')),
+                    TextField(controller: desig, decoration: const InputDecoration(labelText: 'Designation *')),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                ResponsiveFormRow(
+                  children: [
+                    DropdownButtonFormField<String>(
+                      initialValue: empType,
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: 'Staff Category'),
+                      items: const [
+                        DropdownMenuItem(value: 'teaching', child: Text('Teaching / Faculty')),
+                        DropdownMenuItem(value: 'non_teaching', child: Text('Non-Teaching / Admin')),
+                      ],
+                      onChanged: (v) => setS(() => empType = v ?? empType),
+                    ),
+                    DatePickerField(
+                      controller: joiningDate,
+                      labelText: 'Joining Date *',
+                      allowClear: false,
+                    ),
+                    DropdownButtonFormField<String>(
+                      initialValue: empStatus,
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: 'Status'),
+                      items: const [
+                        DropdownMenuItem(value: 'active', child: Text('Active')),
+                        DropdownMenuItem(value: 'on_leave', child: Text('On Leave')),
+                        DropdownMenuItem(value: 'resigned', child: Text('Resigned')),
+                        DropdownMenuItem(value: 'terminated', child: Text('Terminated')),
+                      ],
+                      onChanged: (v) => setS(() => empStatus = v ?? empStatus),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                ResponsiveFormRow(
+                  children: [
+                    TextField(controller: qualification, decoration: const InputDecoration(labelText: 'Qualification (e.g. M.Tech, B.Ed)')),
+                    TextField(controller: specialization, decoration: const InputDecoration(labelText: 'Specialization / Subject')),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Text('Bank, Tax & Salary Structure', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                const SizedBox(height: 8),
+                ResponsiveFormRow(
+                  children: [
+                    TextField(controller: bankName, decoration: const InputDecoration(labelText: 'Bank Name')),
+                    TextField(controller: accountNo, decoration: const InputDecoration(labelText: 'Account No. (Masked)')),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                ResponsiveFormRow(
+                  children: [
+                    TextField(controller: ifsc, decoration: const InputDecoration(labelText: 'IFSC / Routing Code')),
+                    TextField(controller: taxId, decoration: const InputDecoration(labelText: 'PAN / Tax ID')),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                ResponsiveFormRow(
+                  children: [
+                    TextField(
+                      controller: basic,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(labelText: 'Basic Salary (INR)'),
+                    ),
+                    TextField(
+                      controller: hra,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(labelText: 'HRA (INR)'),
+                    ),
+                    TextField(
+                      controller: allowances,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(labelText: 'Allowances (INR)'),
+                    ),
+                  ],
+                ),
+              ],
             ),
           ),
           actions: [
@@ -384,6 +370,7 @@ class _EmployeesScreenState extends ConsumerState<EmployeesScreen> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
+        insetPadding: AppResponsive.dialogInsetPadding(ctx),
         title: const Text('Delete Employee?'),
         content: Text(
           'Are you sure you want to permanently delete $fullName${code.isNotEmpty ? ' ($code)' : ''}? '
@@ -412,10 +399,17 @@ class _EmployeesScreenState extends ConsumerState<EmployeesScreen> {
   }
 
   Future<void> _openEmployeeDetail(String employeeId) async {
-    final res = await ref.read(apiClientProvider).get('/employees/$employeeId');
+    late Map<String, dynamic> res;
+    try {
+      res = await ref.read(apiClientProvider).get('/employees/$employeeId');
+    } catch (e) {
+      if (mounted) showAppSnack(context, e.toString(), isError: true);
+      return;
+    }
     if (!mounted) return;
     final auth = ref.read(authProvider);
     final canManage = auth.user?.canManageEmployees == true;
+    final canViewSalary = auth.user?.canViewPayroll == true;
     final emp = res['employee'] as Map<String, dynamic>;
     final salary = res['salaryStructure'] as Map<String, dynamic>?;
     final attendance = ((res['attendance'] as List?) ?? []).cast<Map<String, dynamic>>();
@@ -426,96 +420,113 @@ class _EmployeesScreenState extends ConsumerState<EmployeesScreen> {
 
     await showDialog<void>(
       context: context,
-      builder: (ctx) => Dialog(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 860, maxHeight: 700),
-          child: DefaultTabController(
-            length: 4,
-            child: Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
-                  child: Row(
-                    children: [
-                      const CircleAvatar(radius: 22, child: Icon(Icons.badge_outlined)),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text('${emp['first_name']} ${emp['last_name']}',
-                                style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700)),
-                            Text('${emp['employee_code']} • ${emp['designation']} (${emp['department']})'),
-                          ],
+      builder: (ctx) => ResponsiveDialogShell(
+        maxWidth: 860,
+        maxHeight: 700,
+        child: DefaultTabController(
+          length: 4,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 10, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const CircleAvatar(radius: 20, child: Icon(Icons.badge_outlined)),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text('${emp['first_name']} ${emp['last_name']}',
+                                  style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                              Text(
+                                '${emp['employee_code']} • ${emp['designation']} (${emp['department']})',
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                      _buildStatusChip(
-                        emp,
-                        canManage,
-                        onUpdated: () {
-                          if (ctx.mounted) {
-                            reopenAfterEdit = true;
-                            Navigator.pop(ctx);
-                          }
-                        },
-                      ),
-                      if (canManage) ...[
-                        const SizedBox(width: 8),
-                        OutlinedButton.icon(
-                          onPressed: () async {
-                            final changed = await _openEmployeeFormDialog(existing: emp, salary: salary);
-                            if (changed && ctx.mounted) {
+                        IconButton(onPressed: () => Navigator.pop(ctx), icon: const Icon(Icons.close)),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        _buildStatusChip(
+                          emp,
+                          canManage,
+                          onUpdated: () {
+                            if (ctx.mounted) {
                               reopenAfterEdit = true;
                               Navigator.pop(ctx);
                             }
                           },
-                          icon: const Icon(Icons.edit_outlined, size: 17),
-                          label: const Text('Edit'),
                         ),
-                        const SizedBox(width: 6),
-                        OutlinedButton.icon(
-                          style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFFB91C1C)),
-                          onPressed: () async {
-                            final deleted = await _confirmAndDeleteEmployee(emp);
-                            if (deleted && ctx.mounted) Navigator.pop(ctx);
-                          },
-                          icon: const Icon(Icons.delete_outline, size: 17),
-                          label: const Text('Delete'),
-                        ),
+                        if (canManage) ...[
+                          OutlinedButton.icon(
+                            onPressed: () async {
+                              final changed = await _openEmployeeFormDialog(existing: emp, salary: salary);
+                              if (changed && ctx.mounted) {
+                                reopenAfterEdit = true;
+                                Navigator.pop(ctx);
+                              }
+                            },
+                            icon: const Icon(Icons.edit_outlined, size: 17),
+                            label: const Text('Edit'),
+                          ),
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFFB91C1C)),
+                            onPressed: () async {
+                              final deleted = await _confirmAndDeleteEmployee(emp);
+                              if (deleted && ctx.mounted) Navigator.pop(ctx);
+                            },
+                            icon: const Icon(Icons.delete_outline, size: 17),
+                            label: const Text('Delete'),
+                          ),
+                        ],
                       ],
-                      IconButton(onPressed: () => Navigator.pop(ctx), icon: const Icon(Icons.close)),
-                    ],
-                  ),
-                ),
-                const TabBar(
-                  tabs: [
-                    Tab(text: 'Profile & Bank'),
-                    Tab(text: 'Documents'),
-                    Tab(text: 'Attendance & Leaves'),
-                    Tab(text: 'Salary & Payslips'),
+                    ),
                   ],
                 ),
-                Expanded(
-                  child: TabBarView(
-                    children: [
-                      ListView(
-                        padding: const EdgeInsets.all(20),
-                        children: [
-                          ListTile(title: const Text('Email'), subtitle: Text('${emp['email'] ?? '-'}')),
-                          ListTile(title: const Text('Phone'), subtitle: Text('${emp['phone'] ?? '-'}')),
-                          ListTile(
-                            title: const Text('Personal Details'),
-                            subtitle: Text('DOB: ${emp['dob'] ?? '-'} • Gender: ${emp['gender'] ?? '-'} • Address: ${emp['address'] ?? '-'}'),
-                          ),
-                          ListTile(
-                            title: const Text('Qualification & Specialization'),
-                            subtitle: Text('${emp['qualification'] ?? '-'} • ${emp['specialization'] ?? '-'}'),
-                          ),
-                          ListTile(
-                            title: const Text('Joining Date & Category'),
-                            subtitle: Text('Joined: ${emp['joining_date']} • ${emp['employee_type']}'),
-                          ),
-                          const Divider(),
+              ),
+              const TabBar(
+                isScrollable: true,
+                tabAlignment: TabAlignment.start,
+                tabs: [
+                  Tab(text: 'Profile & Bank'),
+                  Tab(text: 'Documents'),
+                  Tab(text: 'Attendance & Leaves'),
+                  Tab(text: 'Salary & Payslips'),
+                ],
+              ),
+              Expanded(
+                child: TabBarView(
+                  children: [
+                    ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        ListTile(title: const Text('Email'), subtitle: Text('${emp['email'] ?? '-'}')),
+                        ListTile(title: const Text('Phone'), subtitle: Text('${emp['phone'] ?? '-'}')),
+                        ListTile(
+                          title: const Text('Personal Details'),
+                          subtitle: Text('DOB: ${emp['dob'] ?? '-'} • Gender: ${emp['gender'] ?? '-'} • Address: ${emp['address'] ?? '-'}'),
+                        ),
+                        ListTile(
+                          title: const Text('Qualification & Specialization'),
+                          subtitle: Text('${emp['qualification'] ?? '-'} • ${emp['specialization'] ?? '-'}'),
+                        ),
+                        ListTile(
+                          title: const Text('Joining Date & Category'),
+                          subtitle: Text('Joined: ${emp['joining_date']} • ${emp['employee_type']}'),
+                        ),
+                        const Divider(),
+                        if (canManage || canViewSalary)
                           ListTile(
                             title: const Text('Bank Account & Tax ID'),
                             subtitle: Text(
@@ -523,97 +534,102 @@ class _EmployeesScreenState extends ConsumerState<EmployeesScreen> {
                               'IFSC: ${emp['ifsc_or_routing'] ?? '-'} • Tax/PAN: ${emp['tax_id'] ?? '-'}',
                             ),
                           ),
-                        ],
+                      ],
+                    ),
+                    SingleChildScrollView(
+                      padding: const EdgeInsets.all(16),
+                      child: DocumentManagerWidget(
+                        entityType: 'employee',
+                        entityId: employeeId,
+                        canUpload: auth.user?.canManageEmployeeDocs == true,
+                        canVerify: auth.user?.canVerifyEmployeeDocs == true,
                       ),
-                      SingleChildScrollView(
-                        padding: const EdgeInsets.all(20),
-                        child: DocumentManagerWidget(
-                          entityType: 'employee',
-                          entityId: employeeId,
-                          canUpload: auth.user?.canManageEmployeeDocs == true,
-                          canVerify: auth.user?.canVerifyEmployeeDocs == true,
-                        ),
-                      ),
-                      ListView(
-                        padding: const EdgeInsets.all(20),
-                        children: [
-                          Text('Recent Attendance (${attendance.length})', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
-                          const SizedBox(height: 6),
-                          if (attendance.isEmpty)
-                            const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Text('No attendance records yet.'))
-                          else
-                            ...attendance.map((a) => ListTile(
-                                  dense: true,
-                                  title: Text('${a['attendance_date']}'),
-                                  subtitle: Text('In: ${a['check_in_time'] ?? '-'} • Out: ${a['check_out_time'] ?? '-'}'),
-                                  trailing: StatusBadge('${a['status']}'),
-                                )),
-                          const Divider(),
-                          Text('Leave Requests (${leaves.length})', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
-                          const SizedBox(height: 6),
-                          if (leaves.isEmpty)
-                            const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Text('No leave requests yet.'))
-                          else
-                            ...leaves.map((l) => ListTile(
-                                  dense: true,
-                                  title: Text('${l['leave_type_name']} (${l['days_count']} days)'),
-                                  subtitle: Text('${l['start_date']} to ${l['end_date']} • ${l['reason'] ?? ''}'),
-                                  trailing: StatusBadge('${l['status']}'),
-                                )),
-                        ],
-                      ),
-                      ListView(
-                        padding: const EdgeInsets.all(20),
-                        children: [
-                          if (salary != null)
-                            Card(
-                              child: ListTile(
-                                title: const Text('Configured Salary Structure'),
-                                subtitle: Text(
-                                    'Basic: ${formatCurrency(salary['basic_salary'] as num?)} • HRA: ${formatCurrency(salary['hra'] as num?)} • Allowances: ${formatCurrency(salary['allowances'] as num?)}'),
+                    ),
+                    ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        Text('Recent Attendance (${attendance.length})', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                        const SizedBox(height: 6),
+                        if (attendance.isEmpty)
+                          const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Text('No attendance records yet.'))
+                        else
+                          ...attendance.map((a) => ResponsiveEntityCard(
+                                margin: const EdgeInsets.only(bottom: 6),
+                                title: Text('${a['attendance_date']}'),
+                                subtitle: Text('In: ${a['check_in_time'] ?? '-'} • Out: ${a['check_out_time'] ?? '-'}'),
+                                trailingWidgets: [StatusBadge('${a['status']}')],
+                              )),
+                        const Divider(),
+                        Text('Leave Requests (${leaves.length})', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                        const SizedBox(height: 6),
+                        if (leaves.isEmpty)
+                          const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Text('No leave requests yet.'))
+                        else
+                          ...leaves.map((l) => ResponsiveEntityCard(
+                                margin: const EdgeInsets.only(bottom: 6),
+                                title: Text('${l['leave_type_name']} (${l['days_count']} days)'),
+                                subtitle: Text('${l['start_date']} to ${l['end_date']} • ${l['reason'] ?? ''}'),
+                                trailingWidgets: [StatusBadge('${l['status']}')],
+                              )),
+                      ],
+                    ),
+                    !canViewSalary
+                        ? const Center(
+                            child: Padding(
+                              padding: EdgeInsets.all(24),
+                              child: EmptyState(
+                                icon: Icons.lock_outline,
+                                message: 'Salary structures and payslips require Payroll view permission.',
                               ),
                             ),
-                          const SizedBox(height: 12),
-                          Text('Generated Payslips (${payslips.length})', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
-                          if (payslips.isEmpty)
-                            const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Text('No payslips generated yet.'))
-                          else
-                            ...payslips.map((p) => Card(
-                                  child: ListTile(
-                                    title: Text('Month ${p['month']}/${p['year']}'),
-                                    subtitle: Text('Gross: ${formatCurrency(p['gross_pay'] as num?)} • LOP: ${p['lop_days']} days'),
-                                    trailing: Wrap(
-                                      spacing: 8,
-                                      crossAxisAlignment: WrapCrossAlignment.center,
-                                      children: [
-                                        Text(formatCurrency(p['net_pay'] as num?), style: const TextStyle(fontWeight: FontWeight.w700)),
-                                        OutlinedButton.icon(
-                                          onPressed: () => PdfGenerators.printPayslip(
-                                            brand: auth.pdfHeader,
-                                            month: (p['month'] as num).toInt(),
-                                            year: (p['year'] as num).toInt(),
-                                            item: {
-                                              ...p,
-                                              'employee_name': '${emp['first_name']} ${emp['last_name']}',
-                                              'employee_code': emp['employee_code'],
-                                              'department': emp['department'],
-                                              'designation': emp['designation'],
-                                            },
-                                          ),
-                                          icon: const Icon(Icons.picture_as_pdf, size: 15),
-                                          label: const Text('PDF'),
-                                        ),
-                                      ],
+                          )
+                        : ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        if (salary != null)
+                          Card(
+                            child: ListTile(
+                              title: const Text('Configured Salary Structure'),
+                              subtitle: Text(
+                                  'Basic: ${formatCurrency(salary['basic_salary'] as num?)} • HRA: ${formatCurrency(salary['hra'] as num?)} • Allowances: ${formatCurrency(salary['allowances'] as num?)}'),
+                            ),
+                          ),
+                        const SizedBox(height: 12),
+                        Text('Generated Payslips (${payslips.length})', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                        const SizedBox(height: 8),
+                        if (payslips.isEmpty)
+                          const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Text('No payslips generated yet.'))
+                        else
+                          ...payslips.map((p) => ResponsiveEntityCard(
+                                margin: const EdgeInsets.only(bottom: 8),
+                                title: Text('Month ${p['month']}/${p['year']}'),
+                                subtitle: Text('Gross: ${formatCurrency(p['gross_pay'] as num?)} • LOP: ${p['lop_days']} days'),
+                                trailingWidgets: [
+                                  Text(formatCurrency(p['net_pay'] as num?), style: const TextStyle(fontWeight: FontWeight.w700)),
+                                  OutlinedButton.icon(
+                                    onPressed: () => PdfGenerators.printPayslip(
+                                      brand: auth.pdfHeader,
+                                      month: (p['month'] as num).toInt(),
+                                      year: (p['year'] as num).toInt(),
+                                      item: {
+                                        ...p,
+                                        'employee_name': '${emp['first_name']} ${emp['last_name']}',
+                                        'employee_code': emp['employee_code'],
+                                        'department': emp['department'],
+                                        'designation': emp['designation'],
+                                      },
                                     ),
+                                    icon: const Icon(Icons.picture_as_pdf, size: 15),
+                                    label: const Text('PDF'),
                                   ),
-                                )),
-                        ],
-                      ),
-                    ],
-                  ),
+                                ],
+                              )),
+                      ],
+                    ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
@@ -626,6 +642,9 @@ class _EmployeesScreenState extends ConsumerState<EmployeesScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<String?>(authProvider.select((s) => s.activeOrg?.id), (prev, next) {
+      if (prev != next) _load(page: 1);
+    });
     final canManage = ref.watch(authProvider).user?.canManageEmployees == true;
     final filtered = _filteredEmployees();
     final departments = _employees.map((e) => '${e['department']}').toSet().toList()..sort();
@@ -634,165 +653,180 @@ class _EmployeesScreenState extends ConsumerState<EmployeesScreen> {
     final verifiedDocsTotal = _employees.fold<int>(0, (sum, e) => sum + ((e['verified_docs_count'] as num?)?.toInt() ?? 0));
     final allDocsTotal = _employees.fold<int>(0, (sum, e) => sum + ((e['total_docs_count'] as num?)?.toInt() ?? 0));
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SectionHeader(
-          title: 'Employees & Documents',
-          subtitle: 'Staff directory, documents verification, bank/tax details, attendance, leaves & salary setup',
-          actions: [
-            if (canManage)
-              FilledButton.icon(
-                onPressed: () => _openEmployeeFormDialog(),
-                icon: const Icon(Icons.person_add),
-                label: const Text('Add Employee'),
-              ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        if (!_loading)
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            children: [
-              SizedBox(
-                width: 190,
-                child: KpiCard(title: 'Total Staff', value: '${_employees.length}', icon: Icons.badge_outlined),
-              ),
-              SizedBox(
-                width: 190,
-                child: KpiCard(title: 'Teaching / Faculty', value: '$teachingCount', icon: Icons.school_outlined, color: const Color(0xFF0F766E)),
-              ),
-              SizedBox(
-                width: 190,
-                child: KpiCard(title: 'Non-Teaching', value: '$nonTeachingCount', icon: Icons.work_outline, color: const Color(0xFF1D4ED8)),
-              ),
-              SizedBox(
-                width: 190,
-                child: KpiCard(title: 'Docs Verified', value: '$verifiedDocsTotal / $allDocsTotal', icon: Icons.verified_outlined, color: const Color(0xFF15803D)),
-              ),
-            ],
-          ),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 10,
-          runSpacing: 10,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            SizedBox(
-              width: 240,
-              child: TextField(
-                controller: _searchCtrl,
-                onChanged: (_) => setState(() {}),
-                decoration: InputDecoration(
-                  hintText: 'Search staff name, code, dept...',
-                  prefixIcon: const Icon(Icons.search),
-                  suffixIcon: _searchCtrl.text.isNotEmpty
-                      ? IconButton(
-                          icon: const Icon(Icons.clear),
-                          onPressed: () {
-                            _searchCtrl.clear();
-                            setState(() {});
-                          },
-                        )
-                      : null,
-                  isDense: true,
-                ),
-              ),
-            ),
-            if (departments.isNotEmpty)
-              SizedBox(
-                width: 180,
-                child: DropdownButtonFormField<String?>(
-                  initialValue: departments.contains(_filterDept) ? _filterDept : null,
-                  isDense: true,
-                  decoration: const InputDecoration(labelText: 'Department'),
-                  items: [
-                    const DropdownMenuItem<String?>(value: null, child: Text('All')),
-                    ...departments.map((d) => DropdownMenuItem<String?>(value: d, child: Text(d))),
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: CustomScrollView(
+        slivers: [
+          SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SectionHeader(
+                  title: 'Employees & Documents',
+                  subtitle: 'Staff directory, documents verification, bank/tax details, attendance, leaves & salary setup',
+                  actions: [
+                    if (canManage)
+                      FilledButton.icon(
+                        onPressed: () => _openEmployeeFormDialog(),
+                        icon: const Icon(Icons.person_add),
+                        label: const Text('Add Employee'),
+                      ),
                   ],
-                  onChanged: (v) => setState(() => _filterDept = v),
                 ),
-              ),
-            SizedBox(
-              width: 180,
-              child: DropdownButtonFormField<String?>(
-                initialValue: _filterType,
-                isDense: true,
-                decoration: const InputDecoration(labelText: 'Category'),
-                items: const [
-                  DropdownMenuItem<String?>(value: null, child: Text('All')),
-                  DropdownMenuItem<String?>(value: 'teaching', child: Text('Teaching')),
-                  DropdownMenuItem<String?>(value: 'non_teaching', child: Text('Non-Teaching')),
-                ],
-                onChanged: (v) => setState(() => _filterType = v),
-              ),
-            ),
-            SizedBox(
-              width: 160,
-              child: DropdownButtonFormField<String?>(
-                initialValue: _filterStatus,
-                isDense: true,
-                decoration: const InputDecoration(labelText: 'Status'),
-                items: const [
-                  DropdownMenuItem<String?>(value: null, child: Text('All')),
-                  DropdownMenuItem<String?>(value: 'active', child: Text('Active')),
-                  DropdownMenuItem<String?>(value: 'on_leave', child: Text('On Leave')),
-                  DropdownMenuItem<String?>(value: 'resigned', child: Text('Resigned')),
-                  DropdownMenuItem<String?>(value: 'terminated', child: Text('Terminated')),
-                ],
-                onChanged: (v) => setState(() => _filterStatus = v),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        Expanded(
-          child: _loading
-              ? const Center(child: CircularProgressIndicator())
-              : filtered.isEmpty
-                  ? const EmptyState(icon: Icons.badge_outlined, message: 'No employees found.')
-                  : ListView.separated(
-                      itemCount: filtered.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 8),
-                      itemBuilder: (_, i) {
-                        final e = filtered[i];
-                        return Card(
-                          child: ListTile(
-                            onTap: () => _openEmployeeDetail('${e['id']}'),
-                            leading: CircleAvatar(child: Text('${e['first_name']}'[0])),
-                            title: Text('${e['first_name']} ${e['last_name']} (${e['employee_code']})'),
-                            subtitle: Text(
-                              '${e['designation']} • ${e['department']} • Docs: ${e['verified_docs_count']}/${e['total_docs_count']} verified'
-                              '${e['basic_salary'] != null ? ' • Basic: ${formatCurrency(e['basic_salary'] as num?)}' : ''}',
-                            ),
-                            trailing: Wrap(
-                              spacing: 8,
-                              crossAxisAlignment: WrapCrossAlignment.center,
-                              children: [
-                                StatusBadge('${e['employee_type']}'),
-                                _buildStatusChip(e, canManage),
-                                if (canManage) ...[
-                                  IconButton(
-                                    tooltip: 'Edit Employee',
-                                    icon: const Icon(Icons.edit_outlined, size: 19),
-                                    onPressed: () => _openEmployeeFormDialog(existing: e),
-                                  ),
-                                  IconButton(
-                                    tooltip: 'Delete Employee',
-                                    icon: const Icon(Icons.delete_outline, size: 19, color: Color(0xFFB91C1C)),
-                                    onPressed: () => _confirmAndDeleteEmployee(e),
-                                  ),
-                                ],
-                                const Icon(Icons.chevron_right),
-                              ],
+                const SizedBox(height: 12),
+                if (!_loading)
+                  ResponsiveKpiGrid(
+                    minTileWidth: 185,
+                    maxColumns: 4,
+                    children: [
+                      KpiCard(title: 'Total Staff', value: '${_employees.length}', icon: Icons.badge_outlined),
+                      KpiCard(title: 'Teaching / Faculty', value: '$teachingCount', icon: Icons.school_outlined, color: const Color(0xFF0F766E)),
+                      KpiCard(title: 'Non-Teaching', value: '$nonTeachingCount', icon: Icons.work_outline, color: const Color(0xFF1D4ED8)),
+                      KpiCard(title: 'Docs Verified', value: '$verifiedDocsTotal / $allDocsTotal', icon: Icons.verified_outlined, color: const Color(0xFF15803D)),
+                    ],
+                  ),
+                const SizedBox(height: 12),
+                LayoutBuilder(
+                  builder: (_, constraints) {
+                    final w = constraints.maxWidth;
+                    return Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        SizedBox(
+                          width: AppResponsive.filterFieldWidth(w, preferred: 250, isSearch: true),
+                          child: TextField(
+                            controller: _searchCtrl,
+                            onChanged: (_) => setState(() {}),
+                            onSubmitted: (_) => _load(page: 1),
+                            decoration: InputDecoration(
+                              hintText: 'Search staff name, code, dept...',
+                              prefixIcon: const Icon(Icons.search),
+                              suffixIcon: _searchCtrl.text.isNotEmpty
+                                  ? IconButton(
+                                      icon: const Icon(Icons.clear),
+                                      onPressed: () {
+                                        _searchCtrl.clear();
+                                        _load(page: 1);
+                                      },
+                                    )
+                                  : null,
+                              isDense: true,
                             ),
                           ),
-                        );
-                      },
-                    ),
-        ),
-      ],
+                        ),
+                        if (departments.isNotEmpty)
+                          SizedBox(
+                            width: AppResponsive.filterFieldWidth(w, preferred: 180),
+                            child: DropdownButtonFormField<String?>(
+                              initialValue: departments.contains(_filterDept) ? _filterDept : null,
+                              isExpanded: true,
+                              isDense: true,
+                              decoration: const InputDecoration(labelText: 'Department'),
+                              items: [
+                                const DropdownMenuItem<String?>(value: null, child: Text('All')),
+                                ...departments.map((d) => DropdownMenuItem<String?>(
+                                      value: d,
+                                      child: Text(d, overflow: TextOverflow.ellipsis),
+                                    )),
+                              ],
+                              onChanged: (v) => setState(() => _filterDept = v),
+                            ),
+                          ),
+                        SizedBox(
+                          width: AppResponsive.filterFieldWidth(w, preferred: 180),
+                          child: DropdownButtonFormField<String?>(
+                            initialValue: _filterType,
+                            isExpanded: true,
+                            isDense: true,
+                            decoration: const InputDecoration(labelText: 'Category'),
+                            items: const [
+                              DropdownMenuItem<String?>(value: null, child: Text('All')),
+                              DropdownMenuItem<String?>(value: 'teaching', child: Text('Teaching')),
+                              DropdownMenuItem<String?>(value: 'non_teaching', child: Text('Non-Teaching')),
+                            ],
+                            onChanged: (v) => setState(() => _filterType = v),
+                          ),
+                        ),
+                        SizedBox(
+                          width: AppResponsive.filterFieldWidth(w, preferred: 165),
+                          child: DropdownButtonFormField<String?>(
+                            initialValue: _filterStatus,
+                            isExpanded: true,
+                            isDense: true,
+                            decoration: const InputDecoration(labelText: 'Status'),
+                            items: const [
+                              DropdownMenuItem<String?>(value: null, child: Text('All')),
+                              DropdownMenuItem<String?>(value: 'active', child: Text('Active')),
+                              DropdownMenuItem<String?>(value: 'on_leave', child: Text('On Leave')),
+                              DropdownMenuItem<String?>(value: 'resigned', child: Text('Resigned')),
+                              DropdownMenuItem<String?>(value: 'terminated', child: Text('Terminated')),
+                            ],
+                            onChanged: (v) => setState(() => _filterStatus = v),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+                const SizedBox(height: 14),
+              ],
+            ),
+          ),
+          if (_loading)
+            const SliverFillRemaining(hasScrollBody: false, child: Center(child: CircularProgressIndicator()))
+          else if (filtered.isEmpty)
+            const SliverFillRemaining(
+              hasScrollBody: false,
+              child: EmptyState(icon: Icons.badge_outlined, message: 'No employees found.'),
+            )
+          else
+            SliverList.separated(
+              itemCount: filtered.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 8),
+              itemBuilder: (_, i) {
+                final e = filtered[i];
+                return ResponsiveEntityCard(
+                  onTap: () => _openEmployeeDetail('${e['id']}'),
+                  leading: CircleAvatar(child: Text(safeInitial(e['first_name'], fallback: 'E'))),
+                  title: Text('${e['first_name']} ${e['last_name']} (${e['employee_code']})'),
+                  subtitle: Text(
+                    '${e['designation']} • ${e['department']}'
+                    '${e['total_docs_count'] != null ? ' • Docs: ${e['verified_docs_count']}/${e['total_docs_count']} verified' : ''}'
+                    '${e['basic_salary'] != null ? ' • Basic: ${formatCurrency(e['basic_salary'] as num?)}' : ''}',
+                  ),
+                  trailingWidgets: [
+                    StatusBadge('${e['employee_type']}'),
+                    _buildStatusChip(e, canManage),
+                    if (canManage) ...[
+                      IconButton(
+                        tooltip: 'Edit Employee',
+                        icon: const Icon(Icons.edit_outlined, size: 19),
+                        onPressed: () => _openEmployeeFormDialog(existing: e),
+                      ),
+                      IconButton(
+                        tooltip: 'Delete Employee',
+                        icon: const Icon(Icons.delete_outline, size: 19, color: Color(0xFFB91C1C)),
+                        onPressed: () => _confirmAndDeleteEmployee(e),
+                      ),
+                    ],
+                    const Icon(Icons.chevron_right),
+                  ],
+                );
+              },
+            ),
+          if (!_loading && _totalPages > 1)
+            SliverToBoxAdapter(
+              child: PaginationBar(
+                page: _page,
+                totalPages: _totalPages,
+                total: _total,
+                onPageChanged: (p) => _load(page: p),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

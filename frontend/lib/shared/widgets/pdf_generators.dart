@@ -39,7 +39,8 @@ class PdfGenerators {
         .replaceAll('‘', "'")
         .replaceAll('’', "'")
         .replaceAll('“', '"')
-        .replaceAll('”', '"');
+        .replaceAll('”', '"')
+        .replaceAll(RegExp(r'[^\x09\x0A\x0D\x20-\xFF]'), '?');
   }
 
   static String buildReceiptFileName(Map<String, dynamic> receipt) {

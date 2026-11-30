@@ -10,15 +10,17 @@ interface JwtPayload {
   sub: string;
   role: UserRole;
   organizationId: string | null;
+  tv?: number;
 }
 
 export function signAuthToken(user: {
   id: string;
   role: UserRole;
   organizationId: string | null;
+  tokenVersion?: number;
 }): string {
   return jwt.sign(
-    { sub: user.id, role: user.role, organizationId: user.organizationId },
+    { sub: user.id, role: user.role, organizationId: user.organizationId, tv: user.tokenVersion ?? 1 },
     env.jwtSecret,
     { expiresIn: env.jwtExpiresIn as jwt.SignOptions['expiresIn'] },
   );
@@ -28,9 +30,6 @@ export function extractBearerToken(req: Request): string | null {
   const header = req.headers.authorization;
   if (header && header.startsWith('Bearer ')) {
     return header.slice(7).trim();
-  }
-  if (typeof req.query.token === 'string' && req.query.token.trim().length > 0) {
-    return req.query.token.trim();
   }
   return null;
 }
@@ -46,7 +45,7 @@ export function requireAuth(req: Request, _res: Response, next: NextFunction): v
     const db = getDb();
     const row = db
       .prepare(
-        `SELECT id, organization_id, branch_id, email, full_name, role, modules_json, permissions_json, is_active
+        `SELECT id, organization_id, branch_id, email, full_name, role, modules_json, permissions_json, is_active, token_version
          FROM users WHERE id = ?`,
       )
       .get(decoded.sub) as
@@ -60,11 +59,25 @@ export function requireAuth(req: Request, _res: Response, next: NextFunction): v
           modules_json: string | null;
           permissions_json: string | null;
           is_active: number;
+          token_version: number;
         }
       | undefined;
 
     if (!row || row.is_active !== 1) {
       return next(new UnauthorizedError('User account is inactive or missing'));
+    }
+
+    if (typeof decoded.tv !== 'number' || decoded.tv !== row.token_version) {
+      return next(new UnauthorizedError('Session invalidated. Please sign in again.'));
+    }
+
+    if (row.role !== 'super_admin' && row.organization_id) {
+      const org = db
+        .prepare('SELECT status FROM organizations WHERE id = ?')
+        .get(row.organization_id) as { status: string } | undefined;
+      if (!org || org.status !== 'active') {
+        return next(new UnauthorizedError('Organization account is suspended or missing'));
+      }
     }
 
     const access = resolveEffectiveAccess(row.role, row.modules_json, row.permissions_json);

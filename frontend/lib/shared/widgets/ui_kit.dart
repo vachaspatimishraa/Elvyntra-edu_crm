@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../../core/config/app_config.dart';
@@ -9,6 +10,12 @@ String formatCurrency(num? amount) {
   return fmt.format(amount ?? 0);
 }
 
+String safeInitial(dynamic value, {String fallback = '?'}) {
+  final trimmed = (value?.toString() ?? '').trim();
+  if (trimmed.isEmpty) return fallback;
+  return trimmed[0].toUpperCase();
+}
+
 void showAppSnack(BuildContext context, String message, {bool isError = false}) {
   ScaffoldMessenger.of(context).showSnackBar(
     SnackBar(
@@ -17,6 +24,304 @@ void showAppSnack(BuildContext context, String message, {bool isError = false}) 
       behavior: SnackBarBehavior.floating,
     ),
   );
+}
+
+/// Shared screen-size breakpoints and adaptive sizing helpers across
+/// Phone, Tablet, Desktop, Web, Linux, Windows, Android, iOS, and macOS.
+class AppResponsive {
+  AppResponsive._();
+
+  static double width(BuildContext context) => MediaQuery.sizeOf(context).width;
+  static double height(BuildContext context) => MediaQuery.sizeOf(context).height;
+
+  static bool isPhone(BuildContext context) => width(context) < 600;
+  static bool isTablet(BuildContext context) => width(context) >= 600 && width(context) < 960;
+  static bool isDesktop(BuildContext context) => width(context) >= 960;
+
+  static EdgeInsets dialogInsetPadding(BuildContext context) {
+    final w = width(context);
+    final h = height(context);
+    return EdgeInsets.symmetric(
+      horizontal: w < 520 ? 12 : 24,
+      vertical: h < 540 ? 12 : 24,
+    );
+  }
+
+  /// Constrains an [AlertDialog] body width cleanly within the current viewport
+  /// and keeps it vertically scrollable when keyboard/landscape limits height.
+  static Widget alertContent(
+    BuildContext context, {
+    double maxWidth = 460,
+    required Widget child,
+  }) {
+    final size = MediaQuery.sizeOf(context);
+    final kbBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final horizontalPad = size.width < 520 ? 72.0 : 96.0;
+    final w = math.max(220.0, math.min(maxWidth, size.width - horizontalPad));
+    final maxH = math.max(160.0, size.height - kbBottom - 180.0);
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: w, maxHeight: maxH),
+      child: SizedBox(
+        width: w,
+        child: SingleChildScrollView(child: child),
+      ),
+    );
+  }
+
+  /// Responsive filter field width: full available width on narrow phones,
+  /// 2-column friendly on tablets, and [preferred] on wide layouts.
+  static double filterFieldWidth(
+    double availableWidth, {
+    double preferred = 220,
+    bool isSearch = false,
+  }) {
+    if (availableWidth < 480) return availableWidth;
+    if (availableWidth < 720) {
+      return isSearch ? availableWidth : math.min(preferred, (availableWidth - 10) / 2);
+    }
+    return math.min(preferred, availableWidth);
+  }
+}
+
+/// Modal container for multi-tab or list detail dialogs that adapts smoothly to
+/// phones, landscape split screens, tablets, and desktop windows without overflowing.
+class ResponsiveDialogShell extends StatelessWidget {
+  final double maxWidth;
+  final double maxHeight;
+  final Widget child;
+
+  const ResponsiveDialogShell({
+    super.key,
+    this.maxWidth = 820,
+    this.maxHeight = 700,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    final viewInsets = MediaQuery.viewInsetsOf(context);
+    final isPhone = size.width < 600;
+    final hPad = isPhone ? 10.0 : 24.0;
+    final vPad = size.height < 540 ? 10.0 : 24.0;
+    final availW = math.max(260.0, size.width - hPad * 2);
+    final availH = math.max(220.0, size.height - viewInsets.bottom - vPad * 2);
+
+    return Dialog(
+      insetPadding: EdgeInsets.symmetric(horizontal: hPad, vertical: vPad),
+      clipBehavior: Clip.antiAlias,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: math.min(maxWidth, availW),
+          maxHeight: math.min(maxHeight, availH),
+        ),
+        child: child,
+      ),
+    );
+  }
+}
+
+/// Lays out 2-3 form fields side-by-side when space allows and stacks vertically
+/// on compact widths so inputs never squish or overflow.
+class ResponsiveFormRow extends StatelessWidget {
+  final List<Widget> children;
+  final List<int>? flexes;
+  final double spacing;
+  final double minRowWidth;
+
+  const ResponsiveFormRow({
+    super.key,
+    required this.children,
+    this.flexes,
+    this.spacing = 10,
+    this.minRowWidth = 420,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (children.isEmpty) return const SizedBox.shrink();
+    if (children.length == 1) return children.first;
+
+    return LayoutBuilder(
+      builder: (_, constraints) {
+        final effectiveBreakpoint = children.length >= 3 ? math.max(minRowWidth, 480.0) : minRowWidth;
+        if (constraints.maxWidth >= effectiveBreakpoint) {
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (int i = 0; i < children.length; i++) ...[
+                if (i > 0) SizedBox(width: spacing),
+                Expanded(
+                  flex: (flexes != null && i < flexes!.length) ? flexes![i] : 1,
+                  child: children[i],
+                ),
+              ],
+            ],
+          );
+        }
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (int i = 0; i < children.length; i++) ...[
+              if (i > 0) SizedBox(height: spacing),
+              children[i],
+            ],
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Equal-width responsive grid of KPI summary cards that adapts cleanly from
+/// 1 column (very narrow), 2 columns (phones/tablets), to N columns (desktop).
+class ResponsiveKpiGrid extends StatelessWidget {
+  final List<Widget> children;
+  final double minTileWidth;
+  final double spacing;
+  final int maxColumns;
+
+  const ResponsiveKpiGrid({
+    super.key,
+    required this.children,
+    this.minTileWidth = 175,
+    this.spacing = 10,
+    this.maxColumns = 5,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (children.isEmpty) return const SizedBox.shrink();
+    return LayoutBuilder(
+      builder: (_, constraints) {
+        final maxW = constraints.maxWidth;
+        int cols;
+        if (maxW < 330) {
+          cols = 1;
+        } else if (maxW < 600) {
+          cols = math.min(2, children.length);
+        } else {
+          final byWidth = ((maxW + spacing) / (minTileWidth + spacing)).floor();
+          cols = byWidth.clamp(1, math.min(maxColumns, children.length));
+        }
+        final cardW = (maxW - spacing * (cols - 1)) / cols;
+        return Wrap(
+          spacing: spacing,
+          runSpacing: spacing,
+          children: children.map((c) => SizedBox(width: cardW, child: c)).toList(),
+        );
+      },
+    );
+  }
+}
+
+/// Adaptive list card that keeps actions to the right on wide screens and wraps
+/// badges/buttons below the summary on narrow phones so text never squishes.
+class ResponsiveEntityCard extends StatelessWidget {
+  final VoidCallback? onTap;
+  final Widget? leading;
+  final Widget title;
+  final Widget? subtitle;
+  final List<Widget> trailingWidgets;
+  final Color? color;
+  final ShapeBorder? shape;
+  final EdgeInsetsGeometry? margin;
+
+  const ResponsiveEntityCard({
+    super.key,
+    this.onTap,
+    this.leading,
+    required this.title,
+    this.subtitle,
+    this.trailingWidgets = const [],
+    this.color,
+    this.shape,
+    this.margin,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      color: color,
+      shape: shape,
+      margin: margin,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          child: LayoutBuilder(
+            builder: (_, constraints) {
+              final isWide = constraints.maxWidth >= 640 || trailingWidgets.isEmpty;
+              final headerRow = Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (leading != null) ...[
+                    leading!,
+                    const SizedBox(width: 12),
+                  ],
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        DefaultTextStyle.merge(
+                          style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600) ??
+                              const TextStyle(fontWeight: FontWeight.w600),
+                          child: title,
+                        ),
+                        if (subtitle != null) ...[
+                          const SizedBox(height: 3),
+                          DefaultTextStyle.merge(
+                            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                                    ) ??
+                                const TextStyle(),
+                            child: subtitle!,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  if (isWide && trailingWidgets.isNotEmpty) ...[
+                    const SizedBox(width: 12),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.48),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        alignment: WrapAlignment.end,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: trailingWidgets,
+                      ),
+                    ),
+                  ],
+                ],
+              );
+
+              if (isWide || trailingWidgets.isEmpty) return headerRow;
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  headerRow,
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: trailingWidgets,
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class StatusBadge extends StatelessWidget {
@@ -61,32 +366,53 @@ class KpiCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final tint = color ?? scheme.primary;
+    final compact = AppResponsive.isPhone(context);
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.all(compact ? 12 : 16),
         child: Row(
           children: [
             Container(
-              width: 44,
-              height: 44,
+              width: compact ? 36 : 44,
+              height: compact ? 36 : 44,
               decoration: BoxDecoration(
                 color: tint.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(10),
               ),
-              child: Icon(icon, color: tint, size: 22),
+              child: Icon(icon, color: tint, size: compact ? 19 : 22),
             ),
-            const SizedBox(width: 14),
+            SizedBox(width: compact ? 10 : 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(title, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
-                  const SizedBox(height: 3),
-                  Text(value, style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700)),
+                  Text(
+                    title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
+                  const SizedBox(height: 2),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      value,
+                      style: (compact
+                              ? Theme.of(context).textTheme.titleMedium
+                              : Theme.of(context).textTheme.titleLarge)
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                  ),
                   if (subtitle != null && subtitle!.isNotEmpty) ...[
                     const SizedBox(height: 2),
-                    Text(subtitle!, style: Theme.of(context).textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant)),
+                    Text(
+                      subtitle!,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
                   ],
                 ],
               ),
@@ -112,23 +438,38 @@ class SectionHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Wrap(
-      alignment: WrapAlignment.spaceBetween,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      spacing: 12,
-      runSpacing: 10,
-      children: [
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(title, style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700)),
-            if (subtitle != null && subtitle!.isNotEmpty)
-              Text(subtitle!, style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant)),
-          ],
-        ),
-        if (actions.isNotEmpty)
-          Wrap(spacing: 8, runSpacing: 8, children: actions),
-      ],
+    final compact = AppResponsive.isPhone(context);
+    return SizedBox(
+      width: double.infinity,
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 12,
+        runSpacing: 10,
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                title,
+                style: (compact
+                        ? Theme.of(context).textTheme.titleLarge
+                        : Theme.of(context).textTheme.headlineSmall)
+                    ?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              if (subtitle != null && subtitle!.isNotEmpty)
+                Text(
+                  subtitle!,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                ),
+            ],
+          ),
+          if (actions.isNotEmpty) Wrap(spacing: 8, runSpacing: 8, children: actions),
+        ],
+      ),
     );
   }
 }
@@ -149,7 +490,7 @@ class EmptyState extends StatelessWidget {
   Widget build(BuildContext context) {
     return Center(
       child: Padding(
-        padding: const EdgeInsets.all(32),
+        padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -200,6 +541,56 @@ class BrandLogoAvatar extends StatelessWidget {
         width: size,
         height: size,
         fit: BoxFit.contain,
+      ),
+    );
+  }
+}
+
+class PaginationBar extends StatelessWidget {
+  final int page;
+  final int totalPages;
+  final int total;
+  final ValueChanged<int> onPageChanged;
+
+  const PaginationBar({
+    super.key,
+    required this.page,
+    required this.totalPages,
+    required this.total,
+    required this.onPageChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (totalPages <= 1) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 12, bottom: 4),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Flexible(
+            child: Text(
+              'Page $page of $totalPages • $total total records',
+              style: Theme.of(context).textTheme.bodySmall,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          Wrap(
+            spacing: 8,
+            children: [
+              OutlinedButton.icon(
+                onPressed: page > 1 ? () => onPageChanged(page - 1) : null,
+                icon: const Icon(Icons.chevron_left, size: 18),
+                label: const Text('Prev'),
+              ),
+              OutlinedButton.icon(
+                onPressed: page < totalPages ? () => onPageChanged(page + 1) : null,
+                icon: const Icon(Icons.chevron_right, size: 18),
+                label: const Text('Next'),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

@@ -1,9 +1,10 @@
 import cors from 'cors';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import { env } from './config/env.js';
 import { getPlatformBrand } from './config/platform.js';
+import { getDb } from './db/connection.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { academicsRouter } from './routes/academics.routes.js';
 import { admissionsRouter } from './routes/admissions.routes.js';
@@ -14,32 +15,92 @@ import { communicationsRouter } from './routes/communications.routes.js';
 import { dashboardRouter } from './routes/dashboard.routes.js';
 import { documentsRouter } from './routes/documents.routes.js';
 import { employeesRouter } from './routes/employees.routes.js';
-import { examsRouter } from './routes/exams.routes.js';
 import { feesRouter } from './routes/fees.routes.js';
 import { hrRouter } from './routes/hr.routes.js';
 import { organizationsRouter } from './routes/organizations.routes.js';
 import { studentsRouter } from './routes/students.routes.js';
 
+function createAuthRateLimiter(maxRequests = 25, windowMs = 15 * 60 * 1000) {
+  const buckets = new Map<string, number[]>();
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (process.env.NODE_ENV === 'test' && req.headers['x-enforce-rate-limit'] !== '1') {
+      return next();
+    }
+    const now = Date.now();
+    const ipKey = `ip:${req.ip || 'unknown'}`;
+    const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const keys = emailRaw ? [ipKey, `email:${emailRaw}`] : [ipKey];
+
+    for (const key of keys) {
+      const hits = (buckets.get(key) || []).filter((ts) => now - ts < windowMs);
+      if (hits.length >= maxRequests) {
+        res.status(429).json({
+          error: {
+            code: 'TOO_MANY_REQUESTS',
+            message: 'Too many authentication attempts. Please wait and try again.',
+          },
+        });
+        return;
+      }
+      hits.push(now);
+      buckets.set(key, hits);
+    }
+
+    // Bound map size to avoid unbounded memory growth under DDoS
+    while (buckets.size > 10000) {
+      const oldestKey = buckets.keys().next().value;
+      if (oldestKey) buckets.delete(oldestKey);
+      else break;
+    }
+    next();
+  };
+}
+
 export function createApp() {
   const app = express();
+  app.disable('x-powered-by');
+  if (env.trustProxy) {
+    app.set('trust proxy', 1);
+  }
 
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
-  app.use(cors({ origin: env.corsOrigin === '*' ? true : env.corsOrigin.split(',') }));
-  app.use(express.json({ limit: '5mb' }));
-  app.use(express.urlencoded({ extended: true }));
+  app.use(
+    cors({
+      origin: env.corsOrigin === '*' ? true : env.corsOrigin.split(',').map((s) => s.trim()).filter(Boolean),
+    }),
+  );
+  app.use(express.json({ limit: '2mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '2mb' }));
   if (process.env.NODE_ENV !== 'test') {
-    app.use(morgan('dev'));
+    app.use(morgan(env.isProduction ? 'combined' : 'dev'));
   }
 
   app.get('/api/v1/health', (_req, res) => {
     const brand = getPlatformBrand();
-    res.json({
-      status: 'ok',
-      appName: brand.appName,
-      vendor: brand.companyName,
-      timestamp: new Date().toISOString(),
-    });
+    try {
+      getDb().prepare('SELECT 1').get();
+      res.json({
+        status: 'ok',
+        database: 'connected',
+        appName: brand.appName,
+        vendor: brand.companyName,
+        timestamp: new Date().toISOString(),
+      });
+    } catch {
+      res.status(503).json({
+        status: 'error',
+        database: 'unavailable',
+        appName: brand.appName,
+        vendor: brand.companyName,
+        timestamp: new Date().toISOString(),
+      });
+    }
   });
+
+  const authLimiter = createAuthRateLimiter();
+  app.use('/api/v1/auth/login', authLimiter);
+  app.use('/api/v1/auth/change-password', authLimiter);
+  app.use('/api/v1/organizations/users/:id/reset-password', authLimiter);
 
   app.use('/api/v1/branding', brandingRouter);
   app.use('/api/v1/auth', authRouter);
@@ -52,7 +113,6 @@ export function createApp() {
   app.use('/api/v1/employees', employeesRouter);
   app.use('/api/v1/attendance', attendanceRouter);
   app.use('/api/v1/hr', hrRouter);
-  app.use('/api/v1/exams', examsRouter);
   app.use('/api/v1/communications', communicationsRouter);
   app.use('/api/v1/dashboard', dashboardRouter);
 

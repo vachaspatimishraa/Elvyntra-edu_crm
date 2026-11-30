@@ -1,0 +1,7 @@
+# Copy this file to frontend/android/key.properties (never commit real key.properties or .jks files).
+# Generate a release keystore with:
+#   keytool -genkey -v -keystore upload-keystore.jks -keyalg RSA -keysize 2048 -validity 10000 -alias elvyntra
+storePassword=CHANGE_ME_STORE_PASSWORD
+keyPassword=CHANGE_ME_KEY_PASSWORD
+keyAlias=elvyntra
+storeFile=../upload-keystore.jks

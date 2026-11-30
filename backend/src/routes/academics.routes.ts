@@ -6,14 +6,32 @@ import { requireAuth } from '../middleware/auth.js';
 import { requirePermission } from '../middleware/rbac.js';
 import { requireTenant } from '../middleware/tenant.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
-import { ConflictError, NotFoundError } from '../utils/errors.js';
+import { AppError, ConflictError, NotFoundError } from '../utils/errors.js';
+import { assertOrgScoped } from '../utils/validation.js';
 
 export const academicsRouter = Router();
 academicsRouter.use(requireAuth, requireTenant);
 
+const ACADEMICS_READ_PERMS = [
+  'academics.view',
+  'academics.manage',
+  'timetable.manage',
+  'students.view',
+  'students.manage',
+  'admissions.view',
+  'admissions.manage',
+  'leads.view',
+  'leads.manage',
+  'fees.view',
+  'fees.structures.manage',
+  'fees.invoices.manage',
+  'fees.payments.collect',
+];
+
 // Programs (School Classes / College Courses)
 academicsRouter.get(
   '/programs',
+  requirePermission(...ACADEMICS_READ_PERMS),
   asyncHandler((req, res) => {
     const items = getDb()
       .prepare(
@@ -42,8 +60,10 @@ academicsRouter.post(
       sortOrder: z.number().int().optional(),
     });
     const data = schema.parse(req.body);
+    const db = getDb();
+    assertOrgScoped(db, 'branches', data.branchId, req.tenantId!, 'Branch');
     const id = uuidv4();
-    getDb()
+    db
       .prepare(`
         INSERT INTO academic_programs (id, organization_id, branch_id, name, code, program_kind, duration_label, sort_order)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -57,10 +77,27 @@ academicsRouter.delete(
   '/programs/:id',
   requirePermission('academics.manage'),
   asyncHandler((req, res) => {
-    const info = getDb()
-      .prepare('DELETE FROM academic_programs WHERE id = ? AND organization_id = ?')
-      .run(req.params.id, req.tenantId);
-    if (info.changes === 0) throw new NotFoundError('Program/Class not found');
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id FROM academic_programs WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, req.tenantId);
+    if (!existing) throw new NotFoundError('Program/Class not found');
+
+    const hasCohort = db
+      .prepare('SELECT id FROM academic_cohorts WHERE program_id = ? AND organization_id = ? LIMIT 1')
+      .get(req.params.id, req.tenantId);
+    const hasStudent = db
+      .prepare('SELECT id FROM students WHERE program_id = ? AND organization_id = ? LIMIT 1')
+      .get(req.params.id, req.tenantId);
+    if (hasCohort || hasStudent) {
+      throw new AppError(
+        'Cannot delete program while sections/semesters or students are assigned to it',
+        409,
+        'PROGRAM_IN_USE',
+      );
+    }
+
+    db.prepare('DELETE FROM academic_programs WHERE id = ? AND organization_id = ?').run(req.params.id, req.tenantId);
     res.json({ deleted: true });
   }),
 );
@@ -68,6 +105,7 @@ academicsRouter.delete(
 // Cohorts (Sections / Semesters)
 academicsRouter.get(
   '/cohorts',
+  requirePermission(...ACADEMICS_READ_PERMS),
   asyncHandler((req, res) => {
     const programId = typeof req.query.programId === 'string' ? req.query.programId : null;
     const params: unknown[] = [req.tenantId];
@@ -106,8 +144,12 @@ academicsRouter.post(
       classTeacherId: z.string().optional(),
     });
     const data = schema.parse(req.body);
+    const db = getDb();
+    assertOrgScoped(db, 'academic_programs', data.programId, req.tenantId!, 'Program');
+    assertOrgScoped(db, 'academic_sessions', data.sessionId, req.tenantId!, 'Academic session');
+    assertOrgScoped(db, 'employees', data.classTeacherId, req.tenantId!, 'Class teacher');
     const id = uuidv4();
-    getDb()
+    db
       .prepare(`
         INSERT INTO academic_cohorts (id, organization_id, session_id, program_id, name, cohort_kind, capacity, class_teacher_id)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -121,10 +163,27 @@ academicsRouter.delete(
   '/cohorts/:id',
   requirePermission('academics.manage'),
   asyncHandler((req, res) => {
-    const info = getDb()
-      .prepare('DELETE FROM academic_cohorts WHERE id = ? AND organization_id = ?')
-      .run(req.params.id, req.tenantId);
-    if (info.changes === 0) throw new NotFoundError('Section/Semester not found');
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id FROM academic_cohorts WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, req.tenantId);
+    if (!existing) throw new NotFoundError('Section/Semester not found');
+
+    const hasStudent = db
+      .prepare('SELECT id FROM students WHERE cohort_id = ? AND organization_id = ? LIMIT 1')
+      .get(req.params.id, req.tenantId);
+    const hasTimetable = db
+      .prepare('SELECT id FROM timetable_slots WHERE cohort_id = ? AND organization_id = ? LIMIT 1')
+      .get(req.params.id, req.tenantId);
+    if (hasStudent || hasTimetable) {
+      throw new AppError(
+        'Cannot delete section/semester while students or timetable slots are assigned to it',
+        409,
+        'COHORT_IN_USE',
+      );
+    }
+
+    db.prepare('DELETE FROM academic_cohorts WHERE id = ? AND organization_id = ?').run(req.params.id, req.tenantId);
     res.json({ deleted: true });
   }),
 );
@@ -132,6 +191,7 @@ academicsRouter.delete(
 // Subjects
 academicsRouter.get(
   '/subjects',
+  requirePermission(...ACADEMICS_READ_PERMS),
   asyncHandler((req, res) => {
     const cohortId = typeof req.query.cohortId === 'string' ? req.query.cohortId : null;
     const params: unknown[] = [req.tenantId];
@@ -170,8 +230,12 @@ academicsRouter.post(
       teacherId: z.string().optional(),
     });
     const data = schema.parse(req.body);
+    const db = getDb();
+    assertOrgScoped(db, 'academic_programs', data.programId, req.tenantId!, 'Program');
+    assertOrgScoped(db, 'academic_cohorts', data.cohortId, req.tenantId!, 'Cohort');
+    assertOrgScoped(db, 'employees', data.teacherId, req.tenantId!, 'Teacher');
     const id = uuidv4();
-    getDb()
+    db
       .prepare(`
         INSERT INTO subjects (id, organization_id, program_id, cohort_id, name, code, credits, subject_type, teacher_id)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -184,6 +248,7 @@ academicsRouter.post(
 // Timetable Slots with Conflict Detection
 academicsRouter.get(
   '/timetable',
+  requirePermission('academics.view', 'academics.manage', 'timetable.manage'),
   asyncHandler((req, res) => {
     const cohortId = typeof req.query.cohortId === 'string' ? req.query.cohortId : null;
     const params: unknown[] = [req.tenantId];
@@ -215,7 +280,7 @@ academicsRouter.get(
 
 academicsRouter.post(
   '/timetable',
-  requirePermission('academics.manage'),
+  requirePermission('academics.manage', 'timetable.manage'),
   asyncHandler((req, res) => {
     const schema = z.object({
       sessionId: z.string().min(1),
@@ -233,6 +298,10 @@ academicsRouter.post(
     }
 
     const db = getDb();
+    assertOrgScoped(db, 'academic_sessions', data.sessionId, req.tenantId!, 'Academic session');
+    assertOrgScoped(db, 'academic_cohorts', data.cohortId, req.tenantId!, 'Cohort');
+    assertOrgScoped(db, 'subjects', data.subjectId, req.tenantId!, 'Subject');
+    assertOrgScoped(db, 'employees', data.teacherId, req.tenantId!, 'Teacher');
     const conflicts = db
       .prepare(
         `SELECT id, cohort_id, teacher_id, room_no
@@ -273,7 +342,7 @@ academicsRouter.post(
 
 academicsRouter.delete(
   '/timetable/:id',
-  requirePermission('academics.manage'),
+  requirePermission('academics.manage', 'timetable.manage'),
   asyncHandler((req, res) => {
     const info = getDb()
       .prepare('DELETE FROM timetable_slots WHERE id = ? AND organization_id = ?')

@@ -7,8 +7,8 @@ import { requireAuth } from '../middleware/auth.js';
 import { requirePermission } from '../middleware/rbac.js';
 import { requireTenant } from '../middleware/tenant.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
-import { AppError, ConflictError, NotFoundError } from '../utils/errors.js';
-import { roundMoney } from '../utils/validation.js';
+import { AppError, ConflictError, ForbiddenError, NotFoundError } from '../utils/errors.js';
+import { assertOrgScoped, roundMoney } from '../utils/validation.js';
 
 export const hrRouter = Router();
 hrRouter.use(requireAuth, requireTenant);
@@ -20,7 +20,7 @@ function enumerateDates(startDate: string, endDate: string): string[] {
   if (Number.isNaN(cur.getTime()) || Number.isNaN(end.getTime()) || end < cur) {
     return dates;
   }
-  while (cur <= end && dates.length < 62) {
+  while (cur <= end && dates.length < 366) {
     dates.push(cur.toISOString().slice(0, 10));
     cur.setUTCDate(cur.getUTCDate() + 1);
   }
@@ -30,6 +30,7 @@ function enumerateDates(startDate: string, endDate: string): string[] {
 // Leave Types
 hrRouter.get(
   '/leave-types',
+  requirePermission('leaves.view', 'leaves.apply', 'leaves.approve'),
   asyncHandler((req, res) => {
     const items = getDb()
       .prepare('SELECT * FROM leave_types WHERE organization_id = ? ORDER BY name ASC')
@@ -54,6 +55,101 @@ hrRouter.post(
       .prepare('INSERT INTO leave_types (id, organization_id, name, code, annual_quota, is_paid) VALUES (?, ?, ?, ?, ?, ?)')
       .run(id, req.tenantId, data.name.trim(), data.code.trim().toUpperCase(), data.annualQuota, data.isPaid === false ? 0 : 1);
     res.status(201).json({ item: getDb().prepare('SELECT * FROM leave_types WHERE id = ?').get(id) });
+  }),
+);
+
+hrRouter.delete(
+  '/leave-types/:id',
+  requirePermission('leaves.approve'),
+  asyncHandler((req, res) => {
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id FROM leave_types WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, req.tenantId);
+    if (!existing) throw new NotFoundError('Leave type not found');
+
+    const hasRequest = db
+      .prepare('SELECT id FROM leave_requests WHERE leave_type_id = ? AND organization_id = ? LIMIT 1')
+      .get(req.params.id, req.tenantId);
+    const hasBalance = db
+      .prepare('SELECT id FROM leave_balances WHERE leave_type_id = ? AND organization_id = ? LIMIT 1')
+      .get(req.params.id, req.tenantId);
+    if (hasRequest || hasBalance) {
+      throw new AppError(
+        'Cannot delete leave type while leave requests or balances reference it',
+        409,
+        'LEAVE_TYPE_IN_USE',
+      );
+    }
+
+    db.prepare('DELETE FROM leave_types WHERE id = ? AND organization_id = ?').run(req.params.id, req.tenantId);
+    res.json({ deleted: true });
+  }),
+);
+
+// Leave Balances
+hrRouter.get(
+  '/leave-balances',
+  requirePermission('leaves.view', 'leaves.apply', 'leaves.approve'),
+  asyncHandler((req, res) => {
+    const db = getDb();
+    const year = Number(req.query.year || new Date().getFullYear());
+    const canApprove = userHasPermission(req.user!, 'leaves.approve');
+
+    const leaveTypes = db
+      .prepare('SELECT id, name, code, annual_quota, is_paid FROM leave_types WHERE organization_id = ? ORDER BY name ASC')
+      .all(req.tenantId) as Array<{ id: string; name: string; code: string; annual_quota: number; is_paid: number }>;
+
+    const empSql = canApprove
+      ? `SELECT id, employee_code, first_name || ' ' || last_name AS employee_name, department, designation
+         FROM employees WHERE organization_id = ? AND employment_status IN ('active', 'on_leave')
+         ORDER BY first_name ASC`
+      : `SELECT id, employee_code, first_name || ' ' || last_name AS employee_name, department, designation
+         FROM employees WHERE organization_id = ? AND user_id = ?`;
+
+    const emps = (canApprove ? db.prepare(empSql).all(req.tenantId) : db.prepare(empSql).all(req.tenantId, req.user!.id)) as Array<{
+      id: string;
+      employee_code: string;
+      employee_name: string;
+      department: string;
+      designation: string;
+    }>;
+
+    const balRows = db
+      .prepare(
+        `SELECT employee_id, leave_type_id, COALESCE(used_days, 0) AS used_days, allocated_days
+         FROM leave_balances WHERE organization_id = ? AND year = ?`,
+      )
+      .all(req.tenantId, year) as Array<{
+      employee_id: string;
+      leave_type_id: string;
+      used_days: number;
+      allocated_days: number;
+    }>;
+    const balMap = new Map<string, { used_days: number; allocated_days: number }>();
+    for (const r of balRows) {
+      balMap.set(`${r.employee_id}:${r.leave_type_id}`, r);
+    }
+
+    const items = emps.map((emp) => {
+      const balances = leaveTypes.map((lt) => {
+        const row = balMap.get(`${emp.id}:${lt.id}`);
+        const allocated = row?.allocated_days ?? lt.annual_quota;
+        const used = row?.used_days ?? 0;
+        return {
+          leave_type_id: lt.id,
+          leave_type_name: lt.name,
+          code: lt.code,
+          is_paid: lt.is_paid,
+          allocated_days: allocated,
+          used_days: used,
+          remaining_days: Math.max(0, allocated - used),
+        };
+      });
+      return { ...emp, year, balances };
+    });
+
+    res.json({ items, year });
   }),
 );
 
@@ -94,21 +190,100 @@ hrRouter.post(
     const schema = z.object({
       employeeId: z.string().optional(),
       leaveTypeId: z.string().min(1),
-      startDate: z.string().min(8),
-      endDate: z.string().min(8),
+      startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       daysCount: z.number().positive(),
       reason: z.string().min(2),
     });
     const data = schema.parse(req.body);
-    const db = getDb();
+    if (data.endDate < data.startDate) {
+      throw new AppError('endDate cannot be before startDate', 400, 'INVALID_DATE_RANGE');
+    }
 
+    const spanDays = enumerateDates(data.startDate, data.endDate).length;
+    if (spanDays === 0) {
+      throw new AppError('Invalid leave date range', 400, 'INVALID_DATE_RANGE');
+    }
+    const minDays = spanDays === 1 ? 0.5 : Math.max(1, spanDays * 0.5);
+    if (data.daysCount > spanDays || data.daysCount < minDays) {
+      throw new AppError(
+        `daysCount (${data.daysCount}) must be between ${minDays} and ${spanDays} for the selected date range`,
+        400,
+        'INVALID_DAYS_COUNT',
+      );
+    }
+
+    const db = getDb();
+    const leaveType = db
+      .prepare('SELECT id, annual_quota, is_paid FROM leave_types WHERE id = ? AND organization_id = ?')
+      .get(data.leaveTypeId, req.tenantId) as { id: string; annual_quota: number; is_paid: number } | undefined;
+    if (!leaveType) {
+      throw new NotFoundError('Leave type not found in this organization');
+    }
+
+    const canApprove = userHasPermission(req.user!, 'leaves.approve');
     let empId = data.employeeId;
-    if (!empId) {
+    if (empId) {
+      const target = db
+        .prepare('SELECT id, user_id FROM employees WHERE id = ? AND organization_id = ?')
+        .get(empId, req.tenantId) as { id: string; user_id: string | null } | undefined;
+      if (!target) throw new NotFoundError('Employee not found in this organization');
+      if (!canApprove && target.user_id !== req.user!.id) {
+        throw new ForbiddenError('You can only submit leave requests for your own employee record');
+      }
+    } else {
       const emp = db
         .prepare('SELECT id FROM employees WHERE user_id = ? AND organization_id = ?')
         .get(req.user!.id, req.tenantId) as { id: string } | undefined;
       if (!emp) throw new NotFoundError('No linked employee profile found for current user');
       empId = emp.id;
+    }
+
+    const overlapping = db
+      .prepare(
+        `SELECT id, status, start_date, end_date FROM leave_requests
+         WHERE organization_id = ? AND employee_id = ?
+           AND status IN ('pending', 'approved')
+           AND start_date <= ? AND end_date >= ?`,
+      )
+      .get(req.tenantId, empId, data.endDate, data.startDate) as
+      | { id: string; status: string; start_date: string; end_date: string }
+      | undefined;
+    if (overlapping) {
+      throw new AppError(
+        `Overlapping ${overlapping.status} leave request already exists (${overlapping.start_date} to ${overlapping.end_date})`,
+        409,
+        'OVERLAPPING_LEAVE',
+      );
+    }
+
+    if (leaveType.is_paid === 1) {
+      const leaveYear = Number.parseInt(data.startDate.slice(0, 4), 10) || new Date().getFullYear();
+      const bal = db
+        .prepare(
+          `SELECT allocated_days, used_days FROM leave_balances
+           WHERE organization_id = ? AND employee_id = ? AND leave_type_id = ? AND year = ?`,
+        )
+        .get(req.tenantId, empId, data.leaveTypeId, leaveYear) as
+        | { allocated_days: number; used_days: number }
+        | undefined;
+      const pendingRow = db
+        .prepare(
+          `SELECT COALESCE(SUM(days_count), 0) AS pending_days
+           FROM leave_requests
+           WHERE organization_id = ? AND employee_id = ? AND leave_type_id = ?
+             AND status = 'pending' AND substr(start_date, 1, 4) = ?`,
+        )
+        .get(req.tenantId, empId, data.leaveTypeId, String(leaveYear)) as { pending_days: number };
+      const allocated = bal?.allocated_days ?? leaveType.annual_quota;
+      const used = (bal?.used_days ?? 0) + (pendingRow?.pending_days ?? 0);
+      if (used + data.daysCount > allocated + 0.001) {
+        throw new AppError(
+          `Insufficient leave balance (remaining including pending: ${Math.max(0, roundMoney(allocated - used))} days)`,
+          400,
+          'INSUFFICIENT_LEAVE_BALANCE',
+        );
+      }
     }
 
     const id = uuidv4();
@@ -134,7 +309,7 @@ hrRouter.patch(
     const updated = withTransaction((db) => {
       const lr = db
         .prepare(
-          `SELECT lr.*, lt.annual_quota
+          `SELECT lr.*, lt.annual_quota, lt.is_paid
            FROM leave_requests lr
            JOIN leave_types lt ON lt.id = lr.leave_type_id
            WHERE lr.id = ? AND lr.organization_id = ?`,
@@ -149,11 +324,52 @@ hrRouter.patch(
             days_count: number;
             status: string;
             annual_quota: number;
+            is_paid: number;
           }
         | undefined;
       if (!lr) throw new NotFoundError('Leave request not found');
       if (lr.status !== 'pending') {
         throw new AppError(`Leave request already ${lr.status}`, 400, 'INVALID_STATE');
+      }
+
+      if (data.decision === 'approved') {
+        const overlappingApproved = db
+          .prepare(
+            `SELECT id, start_date, end_date FROM leave_requests
+             WHERE organization_id = ? AND employee_id = ? AND id != ?
+               AND status = 'approved' AND start_date <= ? AND end_date >= ?`,
+          )
+          .get(req.tenantId, lr.employee_id, lr.id, lr.end_date, lr.start_date) as
+          | { id: string; start_date: string; end_date: string }
+          | undefined;
+        if (overlappingApproved) {
+          throw new AppError(
+            `Employee already has an approved leave overlapping ${overlappingApproved.start_date} to ${overlappingApproved.end_date}`,
+            409,
+            'OVERLAPPING_LEAVE',
+          );
+        }
+
+        const year = Number.parseInt(lr.start_date.slice(0, 4), 10) || new Date().getFullYear();
+        if (lr.is_paid === 1) {
+          const bal = db
+            .prepare(
+              `SELECT allocated_days, used_days FROM leave_balances
+               WHERE organization_id = ? AND employee_id = ? AND leave_type_id = ? AND year = ?`,
+            )
+            .get(req.tenantId, lr.employee_id, lr.leave_type_id, year) as
+            | { allocated_days: number; used_days: number }
+            | undefined;
+          const allocated = bal?.allocated_days ?? lr.annual_quota;
+          const used = bal?.used_days ?? 0;
+          if (used + lr.days_count > allocated + 0.001) {
+            throw new AppError(
+              `Insufficient leave balance to approve (remaining: ${Math.max(0, roundMoney(allocated - used))} days)`,
+              400,
+              'INSUFFICIENT_LEAVE_BALANCE',
+            );
+          }
+        }
       }
 
       db.prepare(`
@@ -189,7 +405,58 @@ hrRouter.patch(
   }),
 );
 
+hrRouter.patch(
+  '/leaves/:id/cancel',
+  requirePermission('leaves.apply', 'leaves.approve'),
+  asyncHandler((req, res) => {
+    const db = getDb();
+    const lr = db
+      .prepare(
+        `SELECT lr.id, lr.status, e.user_id
+         FROM leave_requests lr
+         JOIN employees e ON e.id = lr.employee_id
+         WHERE lr.id = ? AND lr.organization_id = ?`,
+      )
+      .get(req.params.id, req.tenantId) as { id: string; status: string; user_id: string | null } | undefined;
+    if (!lr) throw new NotFoundError('Leave request not found');
+    if (!userHasPermission(req.user!, 'leaves.approve') && lr.user_id !== req.user!.id) {
+      throw new ForbiddenError('You can only cancel your own pending leave requests');
+    }
+    if (lr.status !== 'pending') {
+      throw new AppError(`Only pending leave requests can be cancelled (current: ${lr.status})`, 400, 'INVALID_STATE');
+    }
+    db.prepare("UPDATE leave_requests SET status = 'cancelled' WHERE id = ?").run(lr.id);
+    res.json({ item: db.prepare('SELECT * FROM leave_requests WHERE id = ?').get(lr.id) });
+  }),
+);
+
 // Salary Structure
+hrRouter.get(
+  '/salary-structures',
+  requirePermission('payroll.view', 'payroll.salary.manage', 'payroll.run'),
+  asyncHandler((req, res) => {
+    const items = getDb()
+      .prepare(
+        `SELECT e.id AS employee_id, e.employee_code, e.first_name || ' ' || e.last_name AS employee_name,
+                e.department, e.designation, e.employee_type, e.employment_status,
+                ss.id AS salary_structure_id,
+                COALESCE(ss.basic_salary, 0) AS basic_salary,
+                COALESCE(ss.hra, 0) AS hra,
+                COALESCE(ss.allowances, 0) AS allowances,
+                COALESCE(ss.pf_deduction, 0) AS pf_deduction,
+                COALESCE(ss.tax_deduction, 0) AS tax_deduction,
+                COALESCE(ss.other_deductions, 0) AS other_deductions,
+                ss.effective_from,
+                CASE WHEN ss.id IS NULL THEN 0 ELSE 1 END AS is_configured
+         FROM employees e
+         LEFT JOIN salary_structures ss ON ss.employee_id = e.id AND ss.organization_id = e.organization_id
+         WHERE e.organization_id = ? AND e.employment_status IN ('active', 'on_leave')
+         ORDER BY e.department ASC, e.first_name ASC`,
+      )
+      .all(req.tenantId);
+    res.json({ items });
+  }),
+);
 hrRouter.put(
   '/salary-structures/:employeeId',
   requirePermission('payroll.salary.manage'),
@@ -319,18 +586,22 @@ hrRouter.post(
       `).run(runId, req.tenantId, data.month, data.year, req.user!.id);
 
       const attStmt = db.prepare(`
-        SELECT status, COUNT(*) AS cnt
+        SELECT attendance_date, status
         FROM employee_attendance
         WHERE organization_id = ? AND employee_id = ? AND attendance_date LIKE ?
-        GROUP BY status
       `);
 
+      const monthStart = `${data.year}-${String(data.month).padStart(2, '0')}-01`;
+      const lastDay = new Date(Date.UTC(data.year, data.month, 0)).getUTCDate();
+      const monthEnd = `${data.year}-${String(data.month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+
       const unpaidLeaveStmt = db.prepare(`
-        SELECT COALESCE(SUM(lr.days_count), 0) AS unpaid_days
+        SELECT lr.start_date, lr.end_date, lr.days_count
         FROM leave_requests lr
         JOIN leave_types lt ON lt.id = lr.leave_type_id
         WHERE lr.organization_id = ? AND lr.employee_id = ?
-          AND lr.status = 'approved' AND lt.is_paid = 0 AND lr.start_date LIKE ?
+          AND lr.status = 'approved' AND lt.is_paid = 0
+          AND lr.start_date <= ? AND lr.end_date >= ?
       `);
 
       const insertItem = db.prepare(`
@@ -342,24 +613,51 @@ hrRouter.post(
       `);
 
       for (const emp of employees) {
-        const attRows = attStmt.all(req.tenantId, emp.id, monthPrefix) as Array<{ status: string; cnt: number }>;
+        const attRows = attStmt.all(req.tenantId, emp.id, monthPrefix) as Array<{
+          attendance_date: string;
+          status: string;
+        }>;
+        const absentDates = new Set<string>();
         let absentDays = 0;
         let halfDays = 0;
         let onLeaveDays = 0;
         let presentMarked = 0;
 
         for (const r of attRows) {
-          if (r.status === 'absent') absentDays += r.cnt;
-          else if (r.status === 'half_day') halfDays += r.cnt;
-          else if (r.status === 'on_leave') onLeaveDays += r.cnt;
-          else if (r.status === 'present' || r.status === 'late') presentMarked += r.cnt;
+          if (r.status === 'absent') {
+            absentDays += 1;
+            absentDates.add(r.attendance_date);
+          } else if (r.status === 'half_day') {
+            halfDays += 1;
+            presentMarked += 0.5;
+          } else if (r.status === 'on_leave') {
+            onLeaveDays += 1;
+          } else if (r.status === 'present' || r.status === 'late') {
+            presentMarked += 1;
+          }
         }
 
-        const unpaidRow = unpaidLeaveStmt.get(req.tenantId, emp.id, monthPrefix) as { unpaid_days: number };
-        const unpaidLeaveDays = unpaidRow?.unpaid_days || 0;
+        const unpaidLeaves = unpaidLeaveStmt.all(req.tenantId, emp.id, monthEnd, monthStart) as Array<{
+          start_date: string;
+          end_date: string;
+          days_count: number;
+        }>;
+        let unpaidLeaveDays = 0;
+        for (const ul of unpaidLeaves) {
+          const overlapStart = ul.start_date > monthStart ? ul.start_date : monthStart;
+          const overlapEnd = ul.end_date < monthEnd ? ul.end_date : monthEnd;
+          const overlapDates = enumerateDates(overlapStart, overlapEnd);
+          // Exclude dates already marked 'absent' in attendance so LOP is not double-counted.
+          const nonAbsentOverlap = overlapDates.filter((d) => !absentDates.has(d)).length;
+          unpaidLeaveDays +=
+            ul.start_date >= monthStart && ul.end_date <= monthEnd && absentDates.size === 0
+              ? ul.days_count
+              : nonAbsentOverlap;
+        }
         const paidLeaveDays = Math.max(0, onLeaveDays - unpaidLeaveDays);
         const lopDays = roundMoney(absentDays + halfDays * 0.5 + unpaidLeaveDays);
-        const presentDays = presentMarked > 0 ? presentMarked : Math.max(0, workingDays - lopDays - paidLeaveDays);
+        const presentDays =
+          presentMarked > 0 ? roundMoney(presentMarked) : Math.max(0, roundMoney(workingDays - lopDays - paidLeaveDays));
 
         const gross = roundMoney(emp.basic_salary + emp.hra + emp.allowances);
         const statutory = roundMoney(emp.pf_deduction + emp.tax_deduction + emp.other_deductions);
@@ -413,9 +711,12 @@ hrRouter.post(
     const data = schema.parse(req.body || {});
     withTransaction((db) => {
       const run = db
-        .prepare('SELECT id FROM payroll_runs WHERE id = ? AND organization_id = ?')
-        .get(req.params.id, req.tenantId);
+        .prepare('SELECT id, status FROM payroll_runs WHERE id = ? AND organization_id = ?')
+        .get(req.params.id, req.tenantId) as { id: string; status: string } | undefined;
       if (!run) throw new NotFoundError('Payroll run not found');
+      if (run.status === 'paid') {
+        throw new AppError('Payroll run has already been marked as paid', 400, 'ALREADY_PAID');
+      }
       db.prepare("UPDATE payroll_runs SET status = 'paid', paid_at = datetime('now') WHERE id = ?").run(req.params.id);
       db.prepare("UPDATE payroll_items SET payment_status = 'paid', payment_ref = ?, paid_at = datetime('now') WHERE payroll_run_id = ?").run(
         data.paymentRef || `PAY-${Date.now()}`,
@@ -423,5 +724,22 @@ hrRouter.post(
       );
     });
     res.json({ item: getDb().prepare('SELECT * FROM payroll_runs WHERE id = ?').get(req.params.id) });
+  }),
+);
+
+hrRouter.delete(
+  '/payroll/runs/:id',
+  requirePermission('payroll.run'),
+  asyncHandler((req, res) => {
+    const db = getDb();
+    const run = db
+      .prepare('SELECT id, status FROM payroll_runs WHERE id = ? AND organization_id = ?')
+      .get(req.params.id, req.tenantId) as { id: string; status: string } | undefined;
+    if (!run) throw new NotFoundError('Payroll run not found');
+    if (run.status === 'paid') {
+      throw new AppError('Cannot delete a payroll run that is already marked as paid', 400, 'ALREADY_PAID');
+    }
+    db.prepare('DELETE FROM payroll_runs WHERE id = ? AND organization_id = ?').run(req.params.id, req.tenantId);
+    res.json({ deleted: true });
   }),
 );

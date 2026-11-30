@@ -1,25 +1,73 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
-import { userHasPermission } from '../config/permissions.js';
+import { isAdminRole, userHasPermission } from '../config/permissions.js';
 import { getDb } from '../db/connection.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requirePermission } from '../middleware/rbac.js';
 import { requireTenant } from '../middleware/tenant.js';
-import { uploadDocumentMiddleware } from '../middleware/upload.js';
+import { sanitizeSegment, uploadDocumentMiddleware } from '../middleware/upload.js';
+import type { AuthUser } from '../types/express.js';
+import { env } from '../config/env.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { AppError, ForbiddenError, NotFoundError } from '../utils/errors.js';
+import { matchesMagicBytes, safeResolveUploadPath, unlinkSafe } from '../utils/validation.js';
 
 export const documentsRouter = Router();
 documentsRouter.use(requireAuth, requireTenant);
 
+const DOC_READ_PERMS = [
+  'students.view',
+  'students.documents.view',
+  'students.documents.manage',
+  'students.documents.verify',
+  'employees.view',
+  'employees.documents.view',
+  'employees.documents.manage',
+  'employees.documents.verify',
+];
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+};
+
+function canReadEntityDocs(user: AuthUser, entityType: string): boolean {
+  if (isAdminRole(user.role)) return true;
+  if (entityType === 'student') {
+    return ['students.view', 'students.documents.view', 'students.documents.manage', 'students.documents.verify'].some((p) =>
+      userHasPermission(user, p),
+    );
+  }
+  if (entityType === 'employee') {
+    return ['employees.view', 'employees.documents.view', 'employees.documents.manage', 'employees.documents.verify'].some((p) =>
+      userHasPermission(user, p),
+    );
+  }
+  return false;
+}
+
 documentsRouter.get(
   '/',
+  requirePermission(...DOC_READ_PERMS),
   asyncHandler((req, res) => {
     const entityType = typeof req.query.entityType === 'string' ? req.query.entityType : null;
     const entityId = typeof req.query.entityId === 'string' ? req.query.entityId : null;
     const status = typeof req.query.status === 'string' ? req.query.status : null;
+
+    if (entityType && !canReadEntityDocs(req.user!, entityType)) {
+      throw new ForbiddenError(`Missing permission to view ${entityType} documents`);
+    }
+
+    const canStudent = canReadEntityDocs(req.user!, 'student');
+    const canEmployee = canReadEntityDocs(req.user!, 'employee');
 
     const params: unknown[] = [req.tenantId];
     let sql = `
@@ -28,6 +76,11 @@ documentsRouter.get(
       LEFT JOIN users u ON u.id = d.verified_by
       WHERE d.organization_id = ?
     `;
+    if (canStudent && !canEmployee) {
+      sql += " AND d.entity_type = 'student'";
+    } else if (!canStudent && canEmployee) {
+      sql += " AND d.entity_type = 'employee'";
+    }
     if (entityType) {
       sql += ' AND d.entity_type = ?';
       params.push(entityType);
@@ -60,7 +113,7 @@ documentsRouter.post(
 
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      unlinkSafe(req.file?.path);
       throw parsed.error;
     }
 
@@ -71,8 +124,14 @@ documentsRouter.post(
     const data = parsed.data;
     const neededPerm = data.entityType === 'student' ? 'students.documents.manage' : 'employees.documents.manage';
     if (!userHasPermission(req.user!, neededPerm)) {
-      fs.unlinkSync(req.file.path);
+      unlinkSafe(req.file.path);
       throw new ForbiddenError(`Missing permission: ${neededPerm}`);
+    }
+
+    const ext = path.extname(req.file.originalname).toLowerCase();
+    if (!matchesMagicBytes(req.file.path, ext)) {
+      unlinkSafe(req.file.path);
+      throw new AppError('Uploaded file contents do not match its declared extension', 400, 'INVALID_FILE_SIGNATURE');
     }
 
     const db = getDb();
@@ -82,31 +141,54 @@ documentsRouter.post(
       .get(data.entityId, req.tenantId);
 
     if (!targetExists) {
-      if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+      unlinkSafe(req.file.path);
       throw new NotFoundError(`${data.entityType} not found in this organization`);
     }
 
-    const id = uuidv4();
-    db.prepare(`
-      INSERT INTO documents (
-        id, organization_id, entity_type, entity_id, doc_type, title,
-        file_name, stored_path, mime_type, file_size_bytes, verification_status,
-        expiry_date, uploaded_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-    `).run(
-      id,
-      req.tenantId,
-      data.entityType,
-      data.entityId,
-      data.docType.trim(),
-      data.title.trim(),
-      req.file.originalname,
-      req.file.path,
-      req.file.mimetype,
-      req.file.size,
-      data.expiryDate || null,
-      req.user!.id,
+    const canonicalMime = MIME_BY_EXT[ext] || req.file.mimetype;
+    const targetDir = path.join(
+      env.uploadDir,
+      sanitizeSegment(req.tenantId!),
+      sanitizeSegment(data.entityType),
+      sanitizeSegment(data.entityId),
     );
+    fs.mkdirSync(targetDir, { recursive: true });
+    const finalPath = path.join(targetDir, path.basename(req.file.path));
+    if (finalPath !== req.file.path) {
+      try {
+        fs.renameSync(req.file.path, finalPath);
+      } catch {
+        fs.copyFileSync(req.file.path, finalPath);
+        unlinkSafe(req.file.path);
+      }
+    }
+
+    const id = uuidv4();
+    try {
+      db.prepare(`
+        INSERT INTO documents (
+          id, organization_id, entity_type, entity_id, doc_type, title,
+          file_name, stored_path, mime_type, file_size_bytes, verification_status,
+          expiry_date, uploaded_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+      `).run(
+        id,
+        req.tenantId,
+        data.entityType,
+        data.entityId,
+        data.docType.trim(),
+        data.title.trim(),
+        req.file.originalname,
+        finalPath,
+        canonicalMime,
+        req.file.size,
+        data.expiryDate || null,
+        req.user!.id,
+      );
+    } catch (err) {
+      unlinkSafe(finalPath);
+      throw err;
+    }
 
     res.status(201).json({ item: db.prepare('SELECT * FROM documents WHERE id = ?').get(id) });
   }),
@@ -114,18 +196,31 @@ documentsRouter.post(
 
 documentsRouter.get(
   '/:id/download',
+  requirePermission(...DOC_READ_PERMS),
   asyncHandler((req, res) => {
     const doc = getDb()
       .prepare('SELECT * FROM documents WHERE id = ? AND organization_id = ?')
       .get(req.params.id, req.tenantId) as
-      | { file_name: string; stored_path: string; mime_type: string }
+      | { entity_type: string; file_name: string; stored_path: string; mime_type: string }
       | undefined;
     if (!doc) throw new NotFoundError('Document not found');
-    if (!fs.existsSync(doc.stored_path)) throw new NotFoundError('Stored file missing on disk');
+    if (!canReadEntityDocs(req.user!, doc.entity_type)) {
+      throw new ForbiddenError(`Missing permission to download ${doc.entity_type} document`);
+    }
 
-    res.setHeader('Content-Type', doc.mime_type);
-    res.setHeader('Content-Disposition', `inline; filename="${doc.file_name.replace(/"/g, '')}"`);
-    res.sendFile(doc.stored_path);
+    const resolvedPath = safeResolveUploadPath(doc.stored_path);
+    if (!resolvedPath || !fs.existsSync(resolvedPath)) {
+      throw new NotFoundError('Stored file missing on disk');
+    }
+
+    const ext = path.extname(doc.file_name).toLowerCase();
+    const safeMime = MIME_BY_EXT[ext] || 'application/octet-stream';
+    const safeName = doc.file_name.replace(/[\r\n";\\]/g, '_');
+    const disposition = ext === '.pdf' || ext === '.png' || ext === '.jpg' || ext === '.jpeg' || ext === '.webp' ? 'inline' : 'attachment';
+
+    res.setHeader('Content-Type', safeMime);
+    res.setHeader('Content-Disposition', `${disposition}; filename="${safeName}"`);
+    res.sendFile(resolvedPath);
   }),
 );
 
@@ -181,9 +276,7 @@ documentsRouter.delete(
     }
 
     db.prepare('DELETE FROM documents WHERE id = ? AND organization_id = ?').run(req.params.id, req.tenantId);
-    if (fs.existsSync(doc.stored_path)) {
-      fs.unlinkSync(doc.stored_path);
-    }
+    unlinkSafe(doc.stored_path);
     res.json({ deleted: true });
   }),
 );

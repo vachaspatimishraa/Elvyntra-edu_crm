@@ -21,16 +21,26 @@ class AppConfig {
   static String get baseAppName =>
       overrideAppTitle.isNotEmpty ? overrideAppTitle : BrandConfig.appName;
 
-  static String get apiOrigin {
-    final idx = apiBaseUrl.indexOf('/api/');
-    return idx > 0 ? apiBaseUrl.substring(0, idx) : apiBaseUrl;
+  static String originFor(String baseUrl) {
+    final trimmed = baseUrl.trim();
+    if (trimmed.startsWith('/')) return '';
+    final idx = trimmed.indexOf('/api/');
+    return idx > 0 ? trimmed.substring(0, idx) : trimmed;
   }
 
-  static String resolveUrl(String? maybeRelative) {
+  static String get apiOrigin => originFor(apiBaseUrl);
+
+  static String resolveWithBase(String baseUrl, String? maybeRelative) {
     if (maybeRelative == null || maybeRelative.isEmpty) return '';
     if (maybeRelative.startsWith('http://') || maybeRelative.startsWith('https://')) {
       return maybeRelative;
     }
-    return '$apiOrigin${maybeRelative.startsWith('/') ? '' : '/'}$maybeRelative';
+    final origin = originFor(baseUrl);
+    final normalizedPath = maybeRelative.startsWith('/') ? maybeRelative : '/$maybeRelative';
+    if (origin.isEmpty) return normalizedPath;
+    final cleanOrigin = origin.endsWith('/') ? origin.substring(0, origin.length - 1) : origin;
+    return '$cleanOrigin$normalizedPath';
   }
+
+  static String resolveUrl(String? maybeRelative) => resolveWithBase(apiBaseUrl, maybeRelative);
 }

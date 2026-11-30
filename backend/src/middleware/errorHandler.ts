@@ -24,8 +24,8 @@ export function errorHandler(
     res.status(400).json({
       error: {
         code: 'VALIDATION_ERROR',
-        message: err.errors.map((e) => `${e.path.join('.') || 'field'}: ${e.message}`).join('; '),
-        details: err.errors,
+        message: err.issues.map((e) => `${e.path.join('.') || 'field'}: ${e.message}`).join('; '),
+        details: err.issues,
       },
     });
     return;
@@ -39,6 +39,28 @@ export function errorHandler(
       },
     });
     return;
+  }
+
+  if (err && typeof err === 'object') {
+    const anyErr = err as { type?: unknown; status?: unknown; statusCode?: unknown };
+    if (anyErr.type === 'entity.too.large' || anyErr.status === 413 || anyErr.statusCode === 413) {
+      res.status(413).json({
+        error: {
+          code: 'PAYLOAD_TOO_LARGE',
+          message: 'Request payload exceeds the maximum allowed size',
+        },
+      });
+      return;
+    }
+    if (anyErr.type === 'entity.parse.failed' || (err instanceof SyntaxError && anyErr.status === 400)) {
+      res.status(400).json({
+        error: {
+          code: 'INVALID_JSON',
+          message: 'Malformed JSON request body',
+        },
+      });
+      return;
+    }
   }
 
   if (err && typeof err === 'object' && 'code' in err) {

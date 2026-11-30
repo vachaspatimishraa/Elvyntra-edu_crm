@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS users (
   permissions_json TEXT NOT NULL DEFAULT '[]',
   phone TEXT,
   is_active INTEGER NOT NULL DEFAULT 1,
+  token_version INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -527,10 +528,34 @@ CREATE TABLE IF NOT EXISTS notifications (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS notification_reads (
+  notification_id TEXT NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  read_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (notification_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS sequence_counters (
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  scope_key TEXT NOT NULL,
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (organization_id, scope_key)
+);
+
 CREATE INDEX IF NOT EXISTS idx_students_org ON students(organization_id, cohort_id, status);
+CREATE INDEX IF NOT EXISTS idx_students_org_created ON students(organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_students_org_adm ON students(organization_id, admission_no);
 CREATE INDEX IF NOT EXISTS idx_employees_org ON employees(organization_id, department, employment_status);
+CREATE INDEX IF NOT EXISTS idx_employees_org_created ON employees(organization_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_documents_entity ON documents(organization_id, entity_type, entity_id);
 CREATE INDEX IF NOT EXISTS idx_invoices_org_student ON fee_invoices(organization_id, student_id, status);
+CREATE INDEX IF NOT EXISTS idx_invoices_org_created ON fee_invoices(organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_invoices_org_due ON fee_invoices(organization_id, status, due_date);
+CREATE INDEX IF NOT EXISTS idx_fee_payments_org_paid ON fee_payments(organization_id, paid_at DESC);
+CREATE INDEX IF NOT EXISTS idx_inquiries_org_upd ON admission_inquiries(organization_id, stage, updated_at DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_inquiry_followups_org_inq ON inquiry_followups(organization_id, inquiry_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_leave_balances_org_year ON leave_balances(organization_id, year, employee_id);
 CREATE INDEX IF NOT EXISTS idx_student_att_date ON student_attendance(organization_id, cohort_id, attendance_date);
 CREATE INDEX IF NOT EXISTS idx_emp_att_date ON employee_attendance(organization_id, attendance_date);
 CREATE INDEX IF NOT EXISTS idx_notices_org ON notices(organization_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_notifications_org_user ON notifications(organization_id, user_id, is_read, created_at DESC);

@@ -51,6 +51,10 @@ export function requireTenant(req: Request, _res: Response, next: NextFunction):
     return next(new NotFoundError('Selected organization does not exist'));
   }
 
+  if (req.user.role !== 'super_admin' && orgExists.status !== 'active') {
+    return next(new ForbiddenError('Selected organization account is suspended'));
+  }
+
   req.tenantId = orgExists.id;
   next();
 }

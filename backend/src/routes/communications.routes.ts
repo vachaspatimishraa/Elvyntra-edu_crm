@@ -1,15 +1,23 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
+import { isAdminRole, userHasPermission } from '../config/permissions.js';
 import { getDb, withTransaction } from '../db/connection.js';
 import { requireAuth } from '../middleware/auth.js';
-import { requirePermission } from '../middleware/rbac.js';
+import { requirePermission, requireRoles } from '../middleware/rbac.js';
 import { requireTenant } from '../middleware/tenant.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { NotFoundError } from '../utils/errors.js';
+import { assertOrgScoped } from '../utils/validation.js';
 
 export const communicationsRouter = Router();
 communicationsRouter.use(requireAuth, requireTenant);
+
+function canSeeFeeReminders(user: Express.Request['user']): boolean {
+  if (!user) return false;
+  if (isAdminRole(user.role)) return true;
+  return ['fees.view', 'fees.payments.collect', 'fees.reminders.send'].some((p) => userHasPermission(user, p));
+}
 
 communicationsRouter.get(
   '/notices',
@@ -30,7 +38,7 @@ communicationsRouter.get(
 
 communicationsRouter.post(
   '/notices',
-  requirePermission('notices.manage'),
+  requireRoles('super_admin', 'org_admin'),
   asyncHandler((req, res) => {
     const schema = z.object({
       title: z.string().min(2),
@@ -45,6 +53,7 @@ communicationsRouter.post(
     const id = uuidv4();
 
     withTransaction((db) => {
+      assertOrgScoped(db, 'academic_cohorts', data.targetCohortId, req.tenantId!, 'Target cohort');
       db.prepare(`
         INSERT INTO notices (id, organization_id, branch_id, title, body, audience, target_cohort_id, priority, is_pinned, expires_at, published_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -74,7 +83,7 @@ communicationsRouter.post(
 
 communicationsRouter.delete(
   '/notices/:id',
-  requirePermission('notices.manage'),
+  requireRoles('super_admin', 'org_admin'),
   asyncHandler((req, res) => {
     const info = getDb().prepare('DELETE FROM notices WHERE id = ? AND organization_id = ?').run(req.params.id, req.tenantId);
     if (info.changes === 0) throw new NotFoundError('Notice not found');
@@ -88,7 +97,7 @@ communicationsRouter.post(
   requirePermission('fees.reminders.send', 'fees.payments.collect'),
   asyncHandler((req, res) => {
     const schema = z.object({
-      invoiceIds: z.array(z.string().min(1)).optional(),
+      invoiceIds: z.array(z.string().min(1)).max(500).optional(),
       channel: z.enum(['in_app', 'sms_log', 'email_log']).optional(),
     });
     const data = schema.parse(req.body || {});
@@ -109,6 +118,7 @@ communicationsRouter.post(
         sql += ` AND fi.id IN (${data.invoiceIds.map(() => '?').join(',')})`;
         params.push(...data.invoiceIds);
       }
+      sql += ' ORDER BY fi.due_date ASC LIMIT 500';
 
       const targets = db.prepare(sql).all(...params) as Array<{
         id: string;
@@ -143,13 +153,27 @@ communicationsRouter.post(
 communicationsRouter.get(
   '/notifications',
   asyncHandler((req, res) => {
+    const allowFees = canSeeFeeReminders(req.user);
+    const feeFilter = allowFees ? '' : " AND n.category != 'fee_reminder'";
     const items = getDb()
       .prepare(
-        `SELECT * FROM notifications
-         WHERE organization_id = ? AND (user_id IS NULL OR user_id = ?)
-         ORDER BY created_at DESC LIMIT 50`,
+        `SELECT n.id, n.organization_id, n.user_id, n.channel, n.category, n.title, n.message,
+                n.reference_type, n.reference_id, n.created_at,
+                CASE
+                  WHEN n.user_id IS NOT NULL THEN n.is_read
+                  WHEN nr.user_id IS NOT NULL THEN 1
+                  ELSE 0
+                END AS is_read
+         FROM notifications n
+         LEFT JOIN notification_reads nr
+           ON nr.notification_id = n.id AND nr.user_id = ?
+         WHERE n.organization_id = ?
+           AND (n.user_id IS NULL OR n.user_id = ?)
+           ${feeFilter}
+         ORDER BY n.created_at DESC
+         LIMIT 50`,
       )
-      .all(req.tenantId, req.user!.id);
+      .all(req.user!.id, req.tenantId, req.user!.id);
     res.json({ items });
   }),
 );
@@ -157,9 +181,30 @@ communicationsRouter.get(
 communicationsRouter.patch(
   '/notifications/:id/read',
   asyncHandler((req, res) => {
-    getDb()
-      .prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND organization_id = ?')
-      .run(req.params.id, req.tenantId);
+    const db = getDb();
+    const row = db
+      .prepare(
+        `SELECT id, user_id, category
+         FROM notifications
+         WHERE id = ? AND organization_id = ? AND (user_id IS NULL OR user_id = ?)`,
+      )
+      .get(req.params.id, req.tenantId, req.user!.id) as
+      | { id: string; user_id: string | null; category: string }
+      | undefined;
+
+    if (!row || (row.category === 'fee_reminder' && !canSeeFeeReminders(req.user))) {
+      throw new NotFoundError('Notification not found');
+    }
+
+    if (row.user_id) {
+      db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ?').run(row.id);
+    } else {
+      // Broadcast notifications track read state per user rather than globally mutating the shared row.
+      db.prepare('INSERT OR IGNORE INTO notification_reads (notification_id, user_id) VALUES (?, ?)').run(
+        row.id,
+        req.user!.id,
+      );
+    }
     res.json({ read: true });
   }),
 );

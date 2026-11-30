@@ -16,16 +16,16 @@ const ALLOWED_MIMES = new Set([
   'application/octet-stream', // fallback used by some Flutter/mobile clients when ext matches
 ]);
 
-function sanitizeSegment(input: string): string {
-  return input.replace(/[^a-zA-Z0-9._-]/g, '_');
+export function sanitizeSegment(input: string): string {
+  const cleaned = input.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.+/g, '.');
+  return cleaned === '.' || cleaned === '..' || !cleaned ? 'misc' : cleaned;
 }
 
 const storage = multer.diskStorage({
   destination: (req, _file, cb) => {
     const orgId = sanitizeSegment(req.tenantId || 'shared');
-    const entityType = sanitizeSegment(String(req.body.entityType || 'general'));
-    const entityId = sanitizeSegment(String(req.body.entityId || 'misc'));
-    const dir = path.join(env.uploadDir, orgId, entityType, entityId);
+    // Stage into a deterministic incoming folder so multipart field ordering does not alter storage layout.
+    const dir = path.join(env.uploadDir, orgId, 'incoming');
     fs.mkdirSync(dir, { recursive: true });
     cb(null, dir);
   },

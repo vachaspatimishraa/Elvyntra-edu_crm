@@ -8,6 +8,34 @@ import { ROLE_PRESETS, ALL_MODULE_IDS, ALL_PERMISSION_IDS } from '../config/perm
 
 const __filename = fileURLToPath(import.meta.url);
 
+export function ensureDefaultAdminAccount(db: Database.Database = getDb()): void {
+  const existingUser = db.prepare('SELECT id FROM users LIMIT 1').get();
+  if (existingUser) {
+    return;
+  }
+
+  if (process.env.NODE_ENV === 'production' && !process.env.INITIAL_ADMIN_PASSWORD?.trim()) {
+    throw new Error(
+      'SECURITY: INITIAL_ADMIN_PASSWORD must be explicitly configured before seeding the initial super_admin in production.',
+    );
+  }
+  const email = (process.env.INITIAL_ADMIN_EMAIL?.trim() || 'elvyntra@gmail.com').toLowerCase();
+  const password = process.env.INITIAL_ADMIN_PASSWORD || 'Admin123';
+  const passwordHash = bcrypt.hashSync(password, 10);
+
+  db.prepare(`
+    INSERT INTO users (id, organization_id, branch_id, email, password_hash, full_name, role, modules_json, permissions_json, phone, is_active)
+    VALUES (?, NULL, NULL, ?, ?, ?, 'super_admin', ?, ?, NULL, 1)
+  `).run(
+    'usr-super-admin',
+    email,
+    passwordHash,
+    'Elvyntra Admin',
+    JSON.stringify(ALL_MODULE_IDS),
+    JSON.stringify(ALL_PERMISSION_IDS),
+  );
+}
+
 export function seedDatabase(db: Database.Database = getDb()): void {
   const existingOrg = db.prepare('SELECT id FROM organizations LIMIT 1').get();
   if (existingOrg) {

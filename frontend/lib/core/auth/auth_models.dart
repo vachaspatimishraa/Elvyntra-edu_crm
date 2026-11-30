@@ -60,6 +60,7 @@ class TenantBranding {
   final String? email;
   final String? phone;
   final String? address;
+  final String status;
 
   const TenantBranding({
     required this.id,
@@ -78,6 +79,7 @@ class TenantBranding {
     this.email,
     this.phone,
     this.address,
+    this.status = 'active',
   });
 
   factory TenantBranding.fromJson(Map<String, dynamic> json) {
@@ -106,6 +108,7 @@ class TenantBranding {
       email: json['email']?.toString(),
       phone: json['phone']?.toString(),
       address: json['address']?.toString(),
+      status: json['status']?.toString() ?? 'active',
     );
   }
 
@@ -137,13 +140,16 @@ class UserModel {
 
   factory UserModel.fromJson(Map<String, dynamic> json) {
     final rawRole = json['role']?.toString() ?? 'staff';
+    final hasExplicitMods = json['modules'] != null;
+    final hasExplicitPerms = json['permissions'] != null;
     final rawMods = ((json['modules'] as List?) ?? []).map((e) => e.toString()).toSet();
     final rawPerms = ((json['permissions'] as List?) ?? []).map((e) => e.toString()).toSet();
 
-    // If caller didn't supply explicit modules/permissions (e.g., unit tests), derive from preset
+    // Only derive from preset when the payload omitted explicit arrays (e.g., unit tests);
+    // honor intentional empty [] arrays returned by the backend.
     Set<String> resolvedMods = rawMods;
     Set<String> resolvedPerms = rawPerms;
-    if (resolvedMods.isEmpty && resolvedPerms.isEmpty) {
+    if (!hasExplicitMods && !hasExplicitPerms) {
       if (rawRole == 'super_admin' || rawRole == 'org_admin') {
         resolvedMods = EduModule.values.map((m) => m.id).toSet();
         resolvedPerms = EduPermissions.catalog.map((p) => p.id).toSet();
@@ -182,22 +188,45 @@ class UserModel {
   bool get canManageUsers => isAdmin || hasPermission(EduPermissions.usersManage);
   bool get canManageOrgs => isSuperAdmin;
   bool get canManageAcademics => hasPermission(EduPermissions.academicsManage);
-  bool get canViewAcademics => hasModule(EduModule.academics);
+  bool get canManageTimetable => hasPermission(EduPermissions.timetableManage);
+  bool get canViewAcademics =>
+      hasPermission(EduPermissions.academicsView) || canManageAcademics || canManageTimetable;
   bool get canManageLeads => hasPermission(EduPermissions.leadsManage);
-  bool get canViewLeads => hasModule(EduModule.leads);
   bool get canPromoteLeads => hasPermission(EduPermissions.leadsPromote) || canManageLeads;
+  bool get canViewLeads => hasPermission(EduPermissions.leadsView) || canManageLeads || canPromoteLeads;
   bool get canManageAdmissions => hasPermission(EduPermissions.admissionsManage);
-  bool get canViewAdmissions => hasModule(EduModule.admissions);
+  bool get canConvertAdmissions => hasPermission(EduPermissions.admissionsConvert) || canManageAdmissions;
+  bool get canViewAdmissions =>
+      hasPermission(EduPermissions.admissionsView) || canManageAdmissions || canConvertAdmissions;
   bool get canManageStudents => hasPermission(EduPermissions.studentsManage);
-  bool get canViewStudents => hasModule(EduModule.students);
   bool get canManageStudentDocs => hasPermission(EduPermissions.studentsDocsManage);
   bool get canVerifyStudentDocs => hasPermission(EduPermissions.studentsDocsVerify);
-  bool get canManageFees => hasModule(EduModule.fees);
+  bool get canViewStudents =>
+      hasPermission(EduPermissions.studentsView) ||
+      canManageStudents ||
+      hasPermission(EduPermissions.studentsDocsView) ||
+      canManageStudentDocs ||
+      canVerifyStudentDocs;
+  bool get canManageFeeStructures => hasPermission(EduPermissions.feesStructuresManage);
+  bool get canManageInvoices => hasPermission(EduPermissions.feesInvoicesManage);
+  bool get canCollectFees => hasPermission(EduPermissions.feesPaymentsCollect);
+  bool get canSendFeeReminders => hasPermission(EduPermissions.feesRemindersSend);
+  bool get canViewFees =>
+      hasPermission(EduPermissions.feesView) ||
+      canManageFeeStructures ||
+      canManageInvoices ||
+      canCollectFees ||
+      canSendFeeReminders;
+  bool get canManageFees => canManageFeeStructures || canManageInvoices || canCollectFees;
   bool get canManageEmployees => hasPermission(EduPermissions.employeesManage);
-  bool get canViewEmployees =>
-      hasPermission(EduPermissions.employeesView) || hasPermission(EduPermissions.employeesManage);
   bool get canManageEmployeeDocs => hasPermission(EduPermissions.employeesDocsManage);
   bool get canVerifyEmployeeDocs => hasPermission(EduPermissions.employeesDocsVerify);
+  bool get canViewEmployees =>
+      hasPermission(EduPermissions.employeesView) ||
+      canManageEmployees ||
+      hasPermission(EduPermissions.employeesDocsView) ||
+      canManageEmployeeDocs ||
+      canVerifyEmployeeDocs;
   bool get canMarkStudentAttendance => hasPermission(EduPermissions.attendanceStudentsMark);
   bool get canViewStudentAttendance =>
       hasPermission(EduPermissions.attendanceStudentsView) || canMarkStudentAttendance;
@@ -205,19 +234,24 @@ class UserModel {
   bool get canViewEmployeeAttendance =>
       hasPermission(EduPermissions.attendanceEmployeesView) || canManageEmployeeAttendance;
   bool get canViewAttendance => canViewStudentAttendance || canViewEmployeeAttendance;
-  bool get canManageHr =>
-      hasPermission(EduPermissions.leavesApprove) || hasPermission(EduPermissions.payrollRun);
-  bool get canViewPayroll =>
-      hasPermission(EduPermissions.payrollView) || hasPermission(EduPermissions.payrollRun);
-  bool get canAccessHrScreen =>
-      canViewPayroll ||
+  bool get canViewLeaves =>
       hasPermission(EduPermissions.leavesView) ||
       hasPermission(EduPermissions.leavesApply) ||
       hasPermission(EduPermissions.leavesApprove);
-  bool get canManageExams =>
-      hasPermission(EduPermissions.examsManage) || hasPermission(EduPermissions.examsMarksEnter);
-  bool get canIssueCertificates => hasPermission(EduPermissions.certificatesIssue);
-  bool get canAccessExamsScreen => hasModule(EduModule.exams);
+  bool get canApproveLeaves => hasPermission(EduPermissions.leavesApprove);
+  bool get canManageHr =>
+      hasPermission(EduPermissions.leavesApprove) || hasPermission(EduPermissions.payrollRun);
+  bool get canManageSalary => hasPermission(EduPermissions.payrollSalaryManage);
+  bool get canViewPayroll =>
+      hasPermission(EduPermissions.payrollView) || canManageSalary || hasPermission(EduPermissions.payrollRun);
+  bool get canViewDocsDashboard =>
+      hasPermission(EduPermissions.studentsDocsView) ||
+      canManageStudentDocs ||
+      canVerifyStudentDocs ||
+      hasPermission(EduPermissions.employeesDocsView) ||
+      canManageEmployeeDocs ||
+      canVerifyEmployeeDocs;
+  bool get canAccessHrScreen => canViewPayroll || canViewLeaves;
 }
 
 class AuthState {
@@ -243,7 +277,10 @@ class AuthState {
     this.branches = const [],
     this.sessions = const [],
     this.error,
+    this.hasCachedSession = false,
   });
+
+  final bool hasCachedSession;
 
   bool get isAuthenticated => token != null && token!.isNotEmpty && user != null;
 
@@ -301,6 +338,7 @@ class AuthState {
     List<Map<String, dynamic>>? branches,
     List<Map<String, dynamic>>? sessions,
     String? error,
+    bool? hasCachedSession,
     bool clearSession = false,
   }) {
     if (clearSession) {
@@ -315,6 +353,7 @@ class AuthState {
         branches: const [],
         sessions: const [],
         error: error,
+        hasCachedSession: false,
       );
     }
     return AuthState(
@@ -328,6 +367,7 @@ class AuthState {
       branches: branches ?? this.branches,
       sessions: sessions ?? this.sessions,
       error: error,
+      hasCachedSession: hasCachedSession ?? this.hasCachedSession,
     );
   }
 }

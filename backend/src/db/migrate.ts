@@ -23,6 +23,9 @@ export function runMigrations(db: Database.Database = getDb()): void {
   if (!colNames.has('permissions_json')) {
     db.exec("ALTER TABLE users ADD COLUMN permissions_json TEXT NOT NULL DEFAULT '[]'");
   }
+  if (!colNames.has('token_version')) {
+    db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1');
+  }
 
   // Additive migration for students academic_year / semester
   const studentCols = db.prepare('PRAGMA table_info(students)').all() as Array<{ name: string }>;
@@ -90,10 +93,11 @@ export function runMigrations(db: Database.Database = getDb()): void {
         permissions_json TEXT NOT NULL DEFAULT '[]',
         phone TEXT,
         is_active INTEGER NOT NULL DEFAULT 1,
+        token_version INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
-      INSERT INTO users_new (id, organization_id, branch_id, email, password_hash, full_name, role, modules_json, permissions_json, phone, is_active, created_at)
-      SELECT id, organization_id, branch_id, email, password_hash, full_name, role, modules_json, permissions_json, phone, is_active, created_at FROM users;
+      INSERT INTO users_new (id, organization_id, branch_id, email, password_hash, full_name, role, modules_json, permissions_json, phone, is_active, token_version, created_at)
+      SELECT id, organization_id, branch_id, email, password_hash, full_name, role, modules_json, permissions_json, phone, is_active, COALESCE(token_version, 1), created_at FROM users;
       DROP TABLE users;
       ALTER TABLE users_new RENAME TO users;
     `);
